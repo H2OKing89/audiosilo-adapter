@@ -1,0 +1,32 @@
+[package]
+name = "audiosilo-adapter"
+version = "0.1.0"
+edition = "2024"
+description = "Third-party metadata provider for audible-rs that reads the AudioSilo Meta catalogue"
+readme = "README.md"
+license = "MIT"
+publish = false
+
+# Same lints as the audible-rs workspace, plus documented public items.
+[lints.rust]
+missing_docs = "warn"
+unexpected_cfgs = "forbid"
+unused_variables = "deny"
+
+[dependencies]
+# The git URL and the 7-character rev must be spelled exactly as the host
+# spells them, or Cargo builds two copies of these crates (see README).
+audible-application = { git = "https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git", rev = "797911b" }
+audible-domain = { git = "https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git", rev = "797911b" }
+async-trait = "0.1"
+futures-util = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "query"] }
+serde_json = "1"
+tokio = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+# Only the live tests and the example need the facade (installation::CallBudget).
+audible-rs = { git = "https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git", rev = "797911b", default-features = false }
+tokio = { version = "1", features = ["rt", "macros", "time"] }
+
+[workspace]

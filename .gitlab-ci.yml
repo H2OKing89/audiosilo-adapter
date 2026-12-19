@@ -1,0 +1,123 @@
+# Docker executor required. audible-rs is fetched from the private
+# gitlab.hackitall.de, so every Rust job needs the masked CI/CD variable
+# AUDIBLE_RS_TOKEN: a read-only token (read_repository) for that instance.
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
+      when: never
+    - if: '$CI_COMMIT_BRANCH || $CI_COMMIT_TAG'
+
+default:
+  interruptible: true
+
+stages: [test, maintenance]
+
+variables:
+  CARGO_HOME: "$CI_PROJECT_DIR/.cache/cargo"
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+.checks:
+  stage: test
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+      when: never
+    - when: on_success
+
+.rust:
+  image: rust:1.94.1-bookworm
+  cache:
+    key:
+      prefix: cargo-1.94.1
+      files: [Cargo.lock]
+    paths: [.cache/cargo/registry/, .cache/cargo/git/, target/]
+  before_script:
+    - test -n "${AUDIBLE_RS_TOKEN:-}" || { echo "AUDIBLE_RS_TOKEN is required to fetch audible-rs" >&2; exit 1; }
+    - git config --global url."https://oauth2:${AUDIBLE_RS_TOKEN}@gitlab.hackitall.de/".insteadOf "https://gitlab.hackitall.de/"
+    - rustc --version && cargo --version
+
+verify:
+  extends: [.checks, .rust]
+  script:
+    - rustup component add rustfmt clippy
+    - cargo fmt --check
+    - cargo clippy --all-targets --locked -- -D warnings
+    - cargo test --locked
+    - RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+
+cargo-audit:
+  extends: [.checks, .rust]
+  script:
+    - cargo install cargo-audit --version 0.23.0 --locked
+    - cargo audit
+
+# Live AudioSilo catalogue checks: scheduled (LIVE_SCHEDULE=true) or manual.
+live:
+  extends: .rust
+  stage: test
+  allow_failure: true
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $LIVE_SCHEDULE == "true"'
+    - if: '$CI_PIPELINE_SOURCE != "schedule"'
+      when: manual
+  script:
+    - cargo test --locked --test live_audiosilo -- --ignored --test-threads=1
+    - cargo run --locked --example lookup -- us B0CJWTXLPJ
+
+gitleaks:
+  extends: .checks
+  image:
+    name: ghcr.io/gitleaks/gitleaks:v8.30.1@sha256:c00b6bd0aeb3071cbcb79009cb16a60dd9e0a7c60e2be9ab65d25e6bc8abbb7f
+    entrypoint: [""]
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - gitleaks git --redact=100 --no-banner --log-opts=--all .
+
+trivy:
+  extends: .checks
+  image:
+    name: aquasec/trivy:0.77.0@sha256:6c905f47039ccead7e05e9c452b9a880e02d5a410d7eb6b70fa71fd9f7f54a36
+    entrypoint: [""]
+  script:
+    - trivy fs --scanners vuln,misconfig --severity HIGH,CRITICAL --exit-code 10 --skip-dirs .cache --skip-dirs target --no-progress .
+  allow_failure:
+    exit_codes: 10
+
+semgrep:
+  extends: .checks
+  image:
+    name: semgrep/semgrep:1.189.0@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40
+    entrypoint: [""]
+  script:
+    - semgrep scan --config p/rust --severity ERROR --metrics off --disable-version-check --jobs 2 --error src tests examples
+  allow_failure:
+    exit_codes: 1
+
+renovate:
+  stage: maintenance
+  interruptible: false
+  resource_group: renovate
+  image:
+    name: renovate/renovate:45.35.2@sha256:180e4b004327273361388434e62b916fc8555e8041ff5ec1a997df9b2a9cccdb
+    entrypoint: [""]
+  environment:
+    name: renovate
+    action: access
+  variables:
+    RENOVATE_PLATFORM: gitlab
+    RENOVATE_ENDPOINT: "$CI_API_V4_URL/"
+    RENOVATE_ONBOARDING: "false"
+    RENOVATE_REQUIRE_CONFIG: required
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $RENOVATE_SCHEDULE == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+  script:
+    - test -n "$RENOVATE_TOKEN"
+    - renovate-config-validator --strict renovate.json
+    - |
+      if [ "${RENOVATE_WRITE_UPDATES:-false}" = "true" ]; then
+        renovate "$CI_PROJECT_PATH"
+      else
+        renovate --dry-run=full "$CI_PROJECT_PATH"
+      fi

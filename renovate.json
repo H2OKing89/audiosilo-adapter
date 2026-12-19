@@ -1,0 +1,21 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended"],
+  "dependencyDashboard": true,
+  "automerge": false,
+  "platformAutomerge": false,
+  "prConcurrentLimit": 3,
+  "packageRules": [
+    {
+      "description": "audible-rs is pinned to an exact revision on purpose; move it by hand with AUDIBLE_RS_REV",
+      "matchPackageNames": ["audible-rs", "audible-application", "audible-domain"],
+      "enabled": false
+    },
+    {
+      "description": "Keep the CI Rust image in step with the toolchain the crate is tested on",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["rust"],
+      "groupName": "Rust toolchain image"
+    }
+  ]
+}
