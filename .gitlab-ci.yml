@@ -26,7 +26,7 @@ variables:
     - when: on_success
 
 .rust:
-  image: rust:1.94.1-bookworm
+  image: rust:1.94.1-bookworm@sha256:6ae102bdbf528294bc79ad6e1fae682f6f7c2a6e6621506ba959f9685b308a55
   cache:
     key:
       prefix: cargo-1.94.1
@@ -58,8 +58,9 @@ live:
   stage: test
   allow_failure: true
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "schedule" && $LIVE_SCHEDULE == "true"'
-    - if: '$CI_PIPELINE_SOURCE != "schedule"'
+    - if: '$CI_PIPELINE_SOURCE == "schedule" && $LIVE_SCHEDULE == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
+      allow_failure: false
+    - if: '$CI_PIPELINE_SOURCE != "schedule" && $CI_COMMIT_REF_PROTECTED == "true"'
       when: manual
   script:
     - cargo test --locked --test live_audiosilo -- --ignored --test-threads=1
@@ -82,8 +83,6 @@ trivy:
     entrypoint: [""]
   script:
     - trivy fs --scanners vuln,misconfig --severity HIGH,CRITICAL --exit-code 10 --skip-dirs .cache --skip-dirs target --no-progress .
-  allow_failure:
-    exit_codes: 10
 
 semgrep:
   extends: .checks
@@ -92,8 +91,6 @@ semgrep:
     entrypoint: [""]
   script:
     - semgrep scan --config p/rust --severity ERROR --metrics off --disable-version-check --jobs 2 --error src tests examples
-  allow_failure:
-    exit_codes: 1
 
 renovate:
   stage: maintenance
