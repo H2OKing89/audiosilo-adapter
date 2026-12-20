@@ -278,13 +278,19 @@ and stops the batch on `429` or `503`.
   staying as they are.
 - `cargo run --locked --example lookup -- us B0CJWTXLPJ` prints a live
   lookup.
-- CI (`.gitlab-ci.yml`) runs fmt, clippy, tests and rustdoc (`verify`),
-  `cargo audit`, gitleaks, trivy and semgrep on every branch, merge request
-  and tag. The `live` job runs the live tests manually, or on a schedule with
-  `LIVE_SCHEDULE=true`; `renovate` runs on a schedule with
-  `RENOVATE_SCHEDULE=true` and `RENOVATE_TOKEN`. Rust jobs need the masked
-  CI/CD variable `AUDIBLE_RS_TOKEN`: a read-only token (`read_repository`)
-  for `gitlab.hackitall.de`, where audible-rs lives.
+- CI runs formatting, Clippy, tests, Rustdoc, and security checks for merge
+  requests, default-branch pushes, and protected release tags. Rust jobs need
+  the protected, masked CI/CD variable `AUDIBLE_RS_TOKEN` with read-only access
+  to the pinned private dependency.
+- Full MR verification runs on a maintainer-owned `codex/*` branch targeting
+  protected `main`. GitLab makes the protected token available only on trusted
+  refs. For contributions from forks, review the proposed code before bringing
+  it into a maintainer branch for full verification.
+- The `live` job queries the live catalogue on a weekly protected-`main`
+  schedule with `LIVE_SCHEDULE=true`, or manually on a protected ref.
+  Renovate uses its own protected schedule with `RENOVATE_SCHEDULE=true`
+  and a separate `RENOVATE_TOKEN`.
+
 
 ## Versioning
 
