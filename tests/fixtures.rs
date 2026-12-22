@@ -379,8 +379,8 @@ async fn exact_match_maps_every_field() {
         [
             recording_id("book/rec"),
             own("work", Subject::Work, "book"),
-            asin("us", ASIN),
             asin("uk", "B0UK000000"),
+            asin("us", ASIN),
         ]
     );
     assert_eq!(record.evidence.path.len(), 1);
@@ -389,7 +389,7 @@ async fn exact_match_maps_every_field() {
     assert_eq!(
         record.evidence.regions,
         Regions::Listings {
-            included: vec!["us".into(), "uk".into()],
+            included: vec!["uk".into(), "us".into()],
             excluded: vec![],
             exhaustive: false,
         }
@@ -930,6 +930,12 @@ async fn ambiguous_recordings_are_duplicates() {
     let found = found[0].as_ref().unwrap();
     assert_eq!(found.candidates.len(), 2);
     assert!(found.automatic().is_none());
+    // A document cannot expand into any number of records.
+    let mut many = vec![recording("rec", &[("us", ASIN)])];
+    many.extend((0..8).map(|n| recording(&format!("rec{n}"), &[("us", ASIN)])));
+    let many = catalogue(work("book", json!(many)));
+    let found = findings(&many.provider(), &[asin("us", ASIN)]).await;
+    assert_eq!(found, [Err(Issue::Duplicate)]);
     let repeated_id = catalogue(work(
         "book",
         json!([recording("rec", &[("us", ASIN)]), recording("rec", &[])]),

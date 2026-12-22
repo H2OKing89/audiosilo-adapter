@@ -11,11 +11,19 @@ use audible_domain::library::metadata::{
     identity::{Id, Isbn, Medium, Scope, Subject},
 };
 use serde_json::Value;
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// The namespace of regional ASINs, as `details::product::id` spells it.
 pub(crate) const AUDIBLE: &str = "audible";
 pub(crate) const ASIN: &str = "asin";
+
+/// The most recordings returned for one ASIN. Each repeats the work's
+/// fields, so a small document could otherwise expand without bound.
+/// AudioSilo's own data never lists a regional ASIN on more than one.
+const MAX_CANDIDATES: usize = 8;
 
 /// Audible ASINs are 10 uppercase ASCII letters or digits. AudioSilo's
 /// lookup is case-sensitive, so any other key would only produce a false
@@ -104,6 +112,9 @@ impl Found {
         if !listed.iter().any(is_named) {
             return Err(Issue::Mismatch);
         }
+        if listed.len() > MAX_CANDIDATES {
+            return Err(Issue::Duplicate);
+        }
         Ok(listed
             .into_iter()
             .map(|r| self.record(r, wanted, is_named(&r), descriptions))
@@ -117,28 +128,31 @@ impl Found {
         let id = recording.get("id").and_then(Value::as_str).unwrap_or("");
         // A recording id is unique only within its work.
         let this = own("recording", Subject::Recording, format!("{work}/{id}"));
-        let mut included: Vec<String> = Vec::new();
         let mut ids = vec![this.clone(), own("work", Subject::Work, work.to_owned())];
+        let mut regions: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for (asin, region) in listings(recording) {
-            if !included.iter().any(|r| r == region) {
-                included.push(region.to_owned());
-            }
+            regions.entry(region).or_default().insert(asin);
+        }
+        for (region, asins) in &regions {
             // Thousands of recordings list several ASINs for one region, but
             // audible-rs takes two ids that differ only in their value for a
             // conflict. So of several, report only the wanted one.
-            let id = Id {
+            let scope = Scope::Region((*region).to_owned());
+            let asin = if scope == wanted.scope && asins.contains(wanted.value.as_str()) {
+                Some(wanted.value.as_str())
+            } else {
+                asins.first().copied().filter(|_| asins.len() == 1)
+            };
+            ids.extend(asin.map(|asin| Id {
                 issuer: AUDIBLE.into(),
                 scheme: ASIN.into(),
                 subject: Subject::Product,
                 value: asin.to_owned(),
-                scope: Scope::Region(region.to_owned()),
+                scope,
                 parent: None,
-            };
-            let only = listings(recording).all(|(a, g)| g != region || a == asin);
-            if (only || id == *wanted) && !ids.contains(&id) {
-                ids.push(id);
-            }
+            }));
         }
+        let included = regions.keys().map(|r| (*r).to_owned()).collect();
         let path = linked.then(|| Link {
             from: wanted.clone(),
             to: this,

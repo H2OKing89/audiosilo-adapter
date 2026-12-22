@@ -34,7 +34,8 @@ fn main() -> ExitCode {
         .build()
         .expect("a Tokio runtime");
     match runtime.block_on(run(market, asins, unlisted)) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
         Err(error) => {
             eprintln!("error: {error}");
             ExitCode::FAILURE
@@ -42,11 +43,12 @@ fn main() -> ExitCode {
     }
 }
 
+/// Whether every ASIN was answered, if only by "not in the catalogue".
 async fn run(
     market: &str,
     asins: &[String],
     unlisted: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<bool, Box<dyn std::error::Error>> {
     let policy = if unlisted {
         RegionPolicy::Unlisted
     } else {
@@ -73,7 +75,7 @@ async fn run(
             Err(issue) => println!("result: {issue} ({issue:?})"),
         }
     }
-    Ok(())
+    Ok(report.complete())
 }
 
 fn show(record: &Record) {

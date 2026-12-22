@@ -206,7 +206,7 @@ says more, the table adds it.
 |---|---|
 | Lookup's recording lists the ASIN for the region | `Ok(Record)` (`Use::Confirmed`) |
 | Lookup's recording lists the ASIN only for other regions | `Err(Mismatch)`; `Binding::read` returns the record as `Use::Blocked`. If the recording lists one other ASIN for the region it is `Use::Conflict`, and if it lists several, `Use::Suggestion`. `Unlisted` may accept it, see above |
-| Several recordings, among them lookup's, list the ASIN for the region | `Err(Duplicate)`; `Binding::read` returns all of them and selects none |
+| Several recordings, among them lookup's, list the ASIN for the region | `Err(Duplicate)`; `Binding::read` returns all of them and selects none, or fails with `Duplicate` too if there are more than eight |
 | Episode, or any other kind of id | `Err(Unsupported)`, no request |
 | ASIN is not exactly 10 uppercase ASCII letters or digits | `Err(Invalid)` for that part, no request (lookup is case-sensitive). Keys that audible-rs itself rejects (empty, surrounding whitespace, a comma) make the whole read fail with `Invalid` before the provider runs |
 | Lookup `404` with AudioSilo's JSON error envelope | `Err(Missing)`: a complete, empty answer. Not in the catalogue, which says nothing about Audible; `report.complete()` stays true |
