@@ -4,7 +4,7 @@ A metadata provider for [audible-rs](https://github.com/mkb79/audible-rs)
 that reads the [AudioSilo Meta](https://meta.audiosilo.app) catalogue. Given
 title ASINs and an Audible marketplace, it looks up the matching AudioSilo
 recording and returns its descriptive fields (title, credits, series, runtime,
-…) as an audible-rs `Record`.
+…) as an audible-rs `Record`, together with the evidence for the match.
 
 This is a third-party crate. It is not affiliated with or endorsed by Audible,
 AudioSilo or the audible-rs project. It reads public catalogue data only: it
@@ -17,7 +17,8 @@ interfaces, and this crate follows one pinned revision of it.
 
 | audiosilo-adapter | audible-rs rev | audible-rs version | AudioSilo API |
 |---|---|---|---|
-| 0.1.0 | `797911b` | 0.1.0-alpha.13 | v1 (OpenAPI 1.0.0) |
+| 0.2.0 | `baf3ef9` (`Provider::lookup`) | 0.1.0-alpha.13 | v1 (OpenAPI 1.0.0) |
+| 0.1.0 | `797911b` (`Provider::fetch`) | 0.1.0-alpha.13 | v1 (OpenAPI 1.0.0) |
 
 Tested on stable Rust only; no minimum supported Rust version is declared.
 
@@ -43,10 +44,14 @@ Tested on stable Rust only; no minimum supported Rust version is declared.
 
 ```toml
 [dependencies]
-audible-rs = { git = "https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git", rev = "797911b", default-features = false }
-audiosilo-adapter = { git = "https://gitlab.qking.dev/H2OKing/audiosilo-adapter.git", tag = "v0.1.0" }
+audible-application = { git = "https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git", rev = "baf3ef9669d97f759c5f77c336d55c3231220996" }
+audible-domain = { git = "https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git", rev = "baf3ef9669d97f759c5f77c336d55c3231220996" }
+audiosilo-adapter = { git = "https://gitlab.qking.dev/H2OKing/audiosilo-adapter.git", tag = "v0.2.0" }
 tokio = { version = "1", features = ["rt"] }
 ```
+
+These two core crates are all a host needs. A host built on the `audible-rs`
+facade adds it with the same URL and `rev`.
 
 Pin the adapter to a tag, and pick the tag whose `AUDIBLE_RS_REV` matches
 your audible-rs `rev` (see the compatibility table). An unpinned git
@@ -58,87 +63,81 @@ below.
 too). The adapter already enables Tokio's timer, and reqwest its IO; the
 runtime must still switch both drivers on with `enable_all()`.
 
-The adapter itself depends only on `audible-application` and `audible-domain`
-from that repository. A host that uses the `audible-rs` facade, as above for
-`installation::CallBudget`, builds the facade's dependencies (SQLite,
-Tantivy, audible-rs's HTTP adapter) anyway. A host that needs only the
-`Provider` trait can depend on those two crates directly, with the same URL
-and `rev`.
-
 ## Matching your audible-rs version
 
 Cargo identifies a git dependency by its URL *and* the exact `rev` string.
-`rev = "797911b"` and `rev = "797911bdcc51cac053157c1b0ebaf3f2d222f782"`
-name the same commit but are two different sources, so Cargo would build two
-copies of `audible_application`, and the adapter would not implement *your*
-copy's `Provider` trait. The symptom is:
+A short and a full SHA name the same commit but are two different sources, so
+Cargo would build two copies of `audible_application`, and the adapter would
+not implement *your* copy's `Provider` trait. The symptom is:
 
 ```text
 error[E0277]: the trait bound `AudioSilo: Provider` is not satisfied
 note: there are multiple different versions of crate `audible_application` in the dependency graph
 ```
 
-Write the dependency exactly as above: the same URL and `rev = "797911b"`
-(also exported as `audiosilo_adapter::AUDIBLE_RS_REV`). The same applies if
-you depend on `audible-application` or `audible-domain` directly.
+Write the dependency exactly as above: the same URL and the full SHA (also
+exported as `audiosilo_adapter::AUDIBLE_RS_REV`).
 
-To build against a local checkout (or, untested, another revision), patch all
-three crates to the same path in your top-level `Cargo.toml`:
+To build against a local checkout (or, untested, another revision), patch the
+crates to one path in your top-level `Cargo.toml`:
 
 ```toml
 [patch."https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git"]
-audible-rs = { path = "../audible-rs" }
 audible-application = { path = "../audible-rs/src/application" }
 audible-domain = { path = "../audible-rs/src/domain" }
 ```
 
-A `[patch]` that points at the same git URL with another `rev` is rejected by
+A host that uses the facade patches `audible-rs` to the same checkout too. A
+`[patch]` that points at the same git URL with another `rev` is rejected by
 Cargo; use a path.
 
 ## Usage
 
-Bind the provider as a custom source of a profile and read titles with a
-deadline. The profile name given to `Profiled::new` must match the one given
-to `Sources::new`, or `bind` returns `Issue::Denied`.
+AudioSilo needs no account, so bind it as a public source and read titles
+with a deadline on the host's monotonic clock.
 
 ```rust,no_run
-use audible_rs::{
-    application::{
-        account::identity::Profiled,
-        deadline::Deadlines,
-        library::details::{Key, sources::{Selection, Sources}},
-    },
-    domain::marketplace::require,
-    installation::CallBudget,
+use audible_application::{
+    deadline::Deadline,
+    library::details::{Key, Provider, flow::Binding, get},
 };
-use audiosilo_adapter::{AudioSilo, SELECTION_ID};
-use std::time::Duration;
+use audible_domain::marketplace::require;
+use audiosilo_adapter::{AudioSilo, SELECTION_ID, capabilities};
+use std::{
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 
-# fn main() -> Result<(), Box<dyn std::error::Error>> {
-let runtime = tokio::runtime::Builder::new_current_thread()
-    .enable_all()
-    .build()?;
-runtime.block_on(async {
-    let selection = Selection::Custom(SELECTION_ID.into());
-    let mut sources = Sources::new("my-profile", require("us")?)?;
-    sources.bind(
-        selection.clone(),
-        Profiled::new("my-profile", AudioSilo::new()?),
-    )?;
-    let budget = CallBudget::new(Duration::from_secs(15), None);
+fn clock() -> Duration {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed()
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let provider: Arc<dyn Provider> = Arc::new(AudioSilo::new()?);
+    let binding = Binding::public(SELECTION_ID, capabilities(), Some(provider), None);
     let keys = [Key::Title("B0CJWTXLPJ".into())];
-    let snapshot = sources.read(selection, &keys, budget.next()).await?;
-    println!("complete: {}", snapshot.report.complete());
-    for entry in &snapshot.report.entries {
+    let deadline = Deadline::new(clock() + Duration::from_secs(15), clock);
+    let report = runtime.block_on(get(&binding, "reader", require("us")?, &keys, deadline))?;
+    println!("complete: {}", report.complete());
+    for entry in &report.entries {
         match &entry.result {
             Ok(record) => println!("{}: {:?}", entry.requested.asin(), record.fields.title),
             Err(issue) => println!("{}: {issue}", entry.requested.asin()),
         }
     }
-    Ok::<(), Box<dyn std::error::Error>>(())
-})
-# }
+    Ok(())
+}
 ```
+
+`details::get` reduces each answer to one record or an `Issue`. Use
+`Binding::read` with a `Grant` to see every candidate with its evidence and
+assessment, including one that is not listed for the marketplace. A host that
+switches between installed sources can bind the provider to `Sources` instead:
+`sources.bind(Selection::Custom(SELECTION_ID.into()), Profiled::new(profile, provider))`.
 
 `examples/lookup.rs` is a runnable version:
 `cargo run --example lookup -- us B0CJWTXLPJ` (add `--unlisted` for
@@ -153,7 +152,7 @@ runtime.block_on(async {
 | `origin(url)` | `https://meta.audiosilo.app` | AudioSilo deployment. `https` with no path, query or fragment (a trailing `/` is ignored); plain `http` only for `localhost`, `127.0.0.1` and `[::1]`. |
 | `user_agent(text)` | `audiosilo-adapter/<version>` | `User-Agent` of every request. |
 | `descriptions(bool)` | `true` | `false` leaves `Fields::description` unset (see "Data source and licensing"). |
-| `region_policy(policy)` | `RegionPolicy::Listed` | Which region listings prove the marketplace (see below). |
+| `region_policy(policy)` | `RegionPolicy::Listed` | Which evidence connects an ASIN to the marketplace (see below). |
 
 `build()` returns a `BuildError` for an unacceptable origin or user agent.
 The HTTP client follows no redirects and gives up connecting after 10
@@ -163,74 +162,101 @@ seconds; the caller's deadline bounds every request, including its body.
 
 For each title ASIN the adapter calls `GET /api/v1/lookup?asin=…`, which
 names a work and one of its recordings, then `GET /api/v1/works/{id}`. Up to
-four keys are processed at once, and each work is fetched once per call even
-if several requested editions belong to it. There are no retries.
+four ASINs are processed at once. Parts of one call that ask for the same ASIN
+share a lookup, and each work is fetched once per call. There are no retries.
 
-AudioSilo's lookup is not region-aware, so the adapter checks the marketplace
-itself: the recording that lookup named must list the requested ASIN under
-the marketplace's region code. AudioSilo uses the same eleven codes as
-audible-rs (`us`, `uk`, `de`, …; `uk`, not `gb`). audible-rs's own checks
-compare only the market and key a provider reports, so this check is the only
-evidence that the data belongs to the requested marketplace.
+The adapter accepts only the ids that `details::product::id` builds for a
+title: Audible ASINs scoped to a marketplace. Episodes, ISBNs and the search
+port are not supported.
 
-AudioSilo's region lists can be incomplete. The German edition of
-*Der Astronaut* (ASIN `3837155668`) is listed only under `uk` and `us`, so a
-`de` request gets `Mismatch` under the default `RegionPolicy::Listed`.
-`RegionPolicy::Unlisted` also accepts the recording lookup named when it
-lists this exact ASIN only under other regions and lists no ASIN at all for
-the requested region.
+### Evidence
+
+The adapter checks what only it can: that lookup and the work document agree
+on the recording and its ASIN. It then reports what AudioSilo states, and
+audible-rs decides whether that answers the request:
+
+| `Evidence` member | Content |
+|---|---|
+| `subject` | `Recording` |
+| `ids` | `audiosilo`/`recording` (`{work}/{recording}`, because AudioSilo's recording ids are unique only within a work), `audiosilo`/`work`, and the recording's regional `audible`/`asin` ids |
+| `path` | One link from the requested product to the recording, if a listing for the requested region (or `RegionPolicy::Unlisted`) supports it |
+| `regions` | The regions the recording lists, never `exhaustive`, because AudioSilo's lists have gaps |
+
+About 9,300 recordings list several ASINs for one region (AudioSilo data of
+2026-12-22). audible-rs treats two ids that differ only in their value as a
+conflict, so for such a region `ids` contains only the requested ASIN, or none
+if another one was requested. The region still appears in `regions`.
+
+AudioSilo uses the same eleven region codes as audible-rs (`us`, `uk`, `de`,
+…; `uk`, not `gb`). Its lists can be incomplete. The German edition of *Der
+Astronaut* (ASIN `3837155668`) is listed only under `uk` and `us`, so a `de`
+request gets `Mismatch` under the default `RegionPolicy::Listed`.
+`RegionPolicy::Unlisted` also accepts the recording lookup named when it lists
+this exact ASIN only under other regions and lists no ASIN at all for the
+requested region. The proof is then the link in `path`, so `Outcome::actual`
+stays `None`. `Grant::allow_unlisted` does not replace this setting: it
+requires an exhaustive region list.
+
+### Results
+
+Results are those of `details::get` and `Sources::read`; where `Binding::read`
+says more, the table adds it.
 
 | Situation | Result |
 |---|---|
-| Exact match: lookup's recording lists the ASIN for the region | `Ok(Record)` |
-| Episode key | `Err(Mismatch)`: episodes are not supported; AudioSilo does not establish episode identity |
-| ASIN is not exactly 10 uppercase ASCII letters or digits | `Err(Invalid)` for that key, no request (lookup is case-sensitive). Keys that audible-rs itself rejects (empty, surrounding whitespace, a comma) make the whole read fail with `Invalid` before the provider runs |
-| Lookup `404` with AudioSilo's JSON error envelope | `Err(Missing)`: not in the catalogue, which says nothing about Audible; `report.complete()` stays true |
-| Any other `404` (for example an HTML page) | `Err(Unavailable)` for that key |
-| `200` that is not `application/json`, not a JSON object, or larger than 2 MiB | `Err(Malformed)` for that key |
-| `400` | `Err(Malformed)` for that key |
-| `500` or any other unexpected status | `Err(Unavailable)` for that key; the batch continues |
-| `429`, `503`, a connection or transport error, or a timeout before the deadline | The batch stops: `fetch` returns `Unavailable`, rows already recorded stay, the rest are reported with `report.interrupted == Some(Unavailable)`. `Retry-After` is not honoured; retrying is the caller's decision |
+| Lookup's recording lists the ASIN for the region | `Ok(Record)` (`Use::Confirmed`) |
+| Lookup's recording lists the ASIN only for other regions | `Err(Mismatch)`; `Binding::read` returns the record as `Use::Blocked`. If the recording lists one other ASIN for the region it is `Use::Conflict`, and if it lists several, `Use::Suggestion`. `Unlisted` may accept it, see above |
+| Several recordings, among them lookup's, list the ASIN for the region | `Err(Duplicate)`; `Binding::read` returns all of them and selects none, or fails with `Duplicate` too if there are more than eight |
+| Episode, or any other kind of id | `Err(Unsupported)`, no request |
+| ASIN is not exactly 10 uppercase ASCII letters or digits | `Err(Invalid)` for that part, no request (lookup is case-sensitive). Keys that audible-rs itself rejects (empty, surrounding whitespace, a comma) make the whole read fail with `Invalid` before the provider runs |
+| Lookup `404` with AudioSilo's JSON error envelope | `Err(Missing)`: a complete, empty answer. Not in the catalogue, which says nothing about Audible; `report.complete()` stays true |
+| Any other `404` (for example an HTML page) | `Err(Unavailable)` for that ASIN |
+| `200` that is not `application/json`, not a JSON object, or larger than 2 MiB | `Err(Malformed)` for that ASIN |
+| `400` | `Err(Malformed)` for that ASIN |
+| `500` or any other unexpected status | `Err(Unavailable)` for that ASIN; the batch continues |
+| `429` | The batch stops with `RateLimited`: finished parts stay, the rest are reported with `report.interrupted == Some(RateLimited)`. `Retry-After` is not honoured; retrying is the caller's decision |
+| `503`, a connection or transport error, or a timeout before the deadline | The batch stops in the same way with `Unavailable` |
 | Deadline passed before or during a request | The batch stops with `Expired` |
 | Lookup answer without a valid work id or recording id | `Err(Malformed)`; an empty recording id gives `Err(Mismatch)` |
 | Work `404` after a successful lookup (inconsistent snapshot) | `Err(Unavailable)` |
 | Work `301` (retired slug) | The JSON body's `redirect` slug (`[A-Za-z0-9_-]+`) is fetched once on the same origin; an invalid slug gives `Err(Malformed)`, a second `301` or a `301` without a JSON body `Err(Unavailable)`. `Location` is never followed |
 | Work `id` differs from the slug fetched | `Err(Mismatch)` |
-| `recordings` is `null`, or no recording lists the ASIN for the region | `Err(Mismatch)` (`Unlisted` may accept, see above) |
+| `recordings` is `null`, or lacks lookup's recording, or that recording does not list the ASIN at all | `Err(Mismatch)` |
 | `recordings` missing, or neither an array nor `null` | `Err(Malformed)` |
-| The ASIN is listed for the region on a different recording than lookup named | `Err(Mismatch)` (conservative) |
-| Several recordings list the ASIN for the region, or lookup's recording id occurs twice | `Err(Duplicate)` |
-
-`Record::revision` is `audiosilo:{work_id}/{recording_id}` as UTF-8 bytes:
-opaque evidence of which AudioSilo work and recording were matched.
+| The ASIN is listed for the region, but only on a recording that lookup did not name | `Err(Mismatch)` (conservative) |
+| Lookup's recording id occurs twice in the work | `Err(Duplicate)` |
 
 ## Field mapping
 
 | `Fields` member | AudioSilo source | Notes |
 |---|---|---|
 | `title`, `subtitle` | work | |
-| `description` | work `description` | The core record's field (CC0-1.0 per AudioSilo's API); omitted with `descriptions(false)`. The CC BY-SA `community_description` is not mapped |
-| `language` | recording `language`, else work `language` | The work's is a BCP 47 tag (`en`, `de`); Audible-sourced records may use other spellings |
+| `description` | work `description` | The core record's field (CC0-1.0 per AudioSilo's API), with an unknown text format; omitted with `descriptions(false)`. The CC BY-SA `community_description` is not mapped |
+| `spoken` | recording `language` | One language, a BCP 47 tag (`en`, `de`) as both `original` and `tag` |
 | `publisher` | recording `publisher` | Publisher of record; may differ from the imprint your marketplace shows |
-| `release_date` | recording `release_date` | Passed through: `YYYY`, `YYYY-MM` or `YYYY-MM-DD` |
-| `runtime` | recording `runtime_min` | `Runtime::Minutes` when it is an integer |
-| `isbn` | recording `isbn` | Only when the list has exactly one entry |
-| `authors` | work `authors` | `role` is `None`; translators may appear here, because AudioSilo does not expose credit roles |
-| `narrators` | recording `narrators` | `role` is `None`. AudioSilo's order, which is not necessarily billing order (multi-narrator recordings may be alphabetical) |
-| `series` | work `series` | `position` is AudioSilo's text (`"2"`, `"2.5"`, `"1-3.5"`); `sort` is `None`. Variant reading orders (`ordering_of`) are kept in AudioSilo's order, after every primary series |
-| `images` | recording `cover_url` | Key `"cover"`; only `https` URLs with a host and no credentials, returned in their parsed, normalised form |
-| `publication`, `contributors`, `categories`, `rating`, `rating_count` | — | Not mapped. Genres are AudioSilo's own slugs, not Audible category ladders |
+| `release_date` | recording `release_date` | `YYYY`, `YYYY-MM` or `YYYY-MM-DD` |
+| `first_published` | work `first_published` | `YYYY` or `YYYY-MM-DD` |
+| `runtime` | recording `runtime_min` | Whole minutes when it is an integer. Precision is `Unknown`: AudioSilo does not document its rounding |
+| `abridged` | recording `abridgement`, else `abridged` when true | `None` when AudioSilo does not know |
+| `isbns` | recording `isbn` | Every entry as spelled: medium `Audio`, subject `Edition`, scope `Unknown`, because the API leaves out an ISBN's marketplace |
+| `authors` | work `authors` | `roles` is `None`; translators may appear here, because the work document does not state credit roles |
+| `narrators` | recording `narrators` | `roles` is `None`. AudioSilo's order, which is not necessarily billing order (multi-narrator recordings may be alphabetical) |
+| `series` | work `series` | `position` is AudioSilo's text (`"2"`, `"2.5"`, `"1-3.5"`); `sort` is `None`. `alternative_order` is `Some(true)` for a variant reading order (`ordering_of`), else `None`. Variants are kept in AudioSilo's order, after every primary series |
+| `images` | recording `cover_url` | Kind and label `cover`, no dimensions; only `https` URLs with a host and no credentials, returned in their parsed, normalised form |
+| `publication`, `dramatized`, `contributors`, `categories`, `ratings` | — | Not mapped. Genres are AudioSilo's own slugs, not Audible category ladders |
 
-`publisher`, `release_date`, `runtime`, `isbn` and `images` describe the
+`publisher`, `release_date`, `runtime`, `isbns` and `images` describe the
 AudioSilo recording as a whole and are the same for every regional ASIN it
-lists. They may not match what the requested marketplace shows: `isbn`, for
+lists. They may not match what the requested marketplace shows: an ISBN, for
 example, can be another marketplace's identifier, and `release_date` the
 recording's first release rather than this ASIN's.
 
-Contributor and series `id`s are AudioSilo slugs (resolvable at
-`/api/v1/people/{id}` and `/api/v1/series/{id}`), not Audible ASINs. Explicit
-empty strings and credits without a name are kept, following the `Fields`
-convention that `None` means unstated.
+Contributor and series `ids` are AudioSilo slugs with the issuer `audiosilo`
+and the scheme `person` or `series` (resolvable at `/api/v1/people/{id}` and
+`/api/v1/series/{id}`). Explicit empty strings, empty lists and credits
+without a name are kept, following the `Fields` convention that `None` means
+unstated. `Record::revision` is `None`, because AudioSilo states no version of
+a record.
 
 ## Data source and licensing
 
@@ -265,14 +291,14 @@ names or library data are sent.
 
 The public deployment allows 100 requests per second per client address
 with a burst of 400 (an IPv6 client counts as its /64), and answers `429`
-beyond that. Each key costs up to two requests (three after a retired-slug
+beyond that. Each ASIN costs up to two requests (three after a retired-slug
 redirect); the adapter keeps at most four requests in flight, does not retry,
-and stops the batch on `429` or `503`.
+and stops the batch on `429` (`RateLimited`) or `503` (`Unavailable`).
 
 ## Testing
 
 - `cargo test --locked` runs the offline tests against a local fixture
-  server, plus this README's example as a doctest (compiled, not run).
+  server, including audible-rs's provider contract, plus this README's example as a doctest (compiled, not run).
 - `cargo test --locked --test live_audiosilo -- --ignored` queries the live
   catalogue; it depends on AudioSilo being reachable and its sample records
   staying as they are.

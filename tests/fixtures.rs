@@ -1,13 +1,27 @@
 //! Offline tests: the adapter against a local fixture server.
 use audible_application::{
+    account::identity::Profiled,
     deadline::Deadline,
-    library::details::{Issue, Key, Record, Report, get},
+    library::details::{
+        Issue, Key, Record, Report, contract,
+        flow::{Binding, Findings, Input, Part, Use},
+        get,
+        policy::Grant,
+        product,
+        sources::{Selection, Sources},
+    },
 };
 use audible_domain::{
-    library::Runtime,
+    library::metadata::{
+        evidence::{Origin, Regions, Relation},
+        fields::{Date, ImageRef, Precision, Unit},
+        identity::{Id, Identifier, Isbn, Medium, Scope, Subject},
+    },
     marketplace::{LOCALES, require},
 };
-use audiosilo_adapter::{AudioSilo, Builder, DEFAULT_ORIGIN, RegionPolicy};
+use audiosilo_adapter::{
+    AudioSilo, Builder, DEFAULT_ORIGIN, RegionPolicy, SELECTION_ID, capabilities,
+};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -181,6 +195,7 @@ fn recording(id: &str, listings: &[(&str, &str)]) -> Value {
         "language": "en",
         "runtime_min": 437,
         "release_date": "2023-09",
+        "abridgement": "unabridged",
         "publisher": "Publisher of Record",
         "asin": asins,
         "isbn": ["9798888439524"],
@@ -196,6 +211,7 @@ fn work(id: &str, recordings: Value) -> Value {
         "subtitle": "",
         "description": "Community-written text.",
         "language": "de",
+        "first_published": "2021",
         "genres": ["fantasy"],
         "authors": [
             {"id": "writer", "name": "Writer"},
@@ -209,6 +225,15 @@ fn work(id: &str, recordings: Value) -> Value {
         ],
         "recordings": recordings
     })
+}
+
+fn isbn(original: &str) -> Isbn {
+    Isbn {
+        original: original.into(),
+        medium: Medium::Audio,
+        subject: Subject::Edition,
+        scope: Scope::Unknown,
+    }
 }
 
 fn hit(work: &str, recording: &str) -> Reply {
@@ -253,15 +278,69 @@ fn titles(asins: &[&str]) -> Vec<Key> {
         .collect()
 }
 
+fn bind(source: &AudioSilo) -> Binding<'static> {
+    let provider = Arc::new(source.clone());
+    Binding::public(SELECTION_ID, capabilities(), Some(provider), None)
+}
+
 async fn read_keys(source: &AudioSilo, market: &str, keys: &[Key]) -> Report {
     get(
-        source,
+        &bind(source),
+        "reader",
         require(market).unwrap(),
         keys,
         within(Duration::from_secs(20)),
     )
     .await
     .unwrap()
+}
+
+/// A request for one identifier without a library target.
+fn input(key: Identifier) -> Input {
+    let mut grant = Grant::new("reader", "test", SELECTION_ID);
+    grant.keys.push(key.clone());
+    Input {
+        grant,
+        explicit: Some(key),
+    }
+}
+
+fn asin(market: &str, asin: &str) -> Id {
+    product::id(require(market).unwrap(), &Key::Title(asin.into()))
+}
+
+fn own(scheme: &str, subject: Subject, value: &str) -> Id {
+    Id {
+        issuer: "audiosilo".into(),
+        scheme: scheme.into(),
+        subject,
+        value: value.into(),
+        scope: Scope::Global,
+        parent: None,
+    }
+}
+
+fn recording_id(value: &str) -> Id {
+    own("recording", Subject::Recording, value)
+}
+
+/// Everything the application found out about each requested id.
+async fn findings(source: &AudioSilo, wanted: &[Id]) -> Vec<Result<Findings, Issue>> {
+    let inputs: Vec<Input> = wanted
+        .iter()
+        .map(|id| input(Identifier::Assigned(id.clone())))
+        .collect();
+    let deadline = within(Duration::from_secs(20));
+    let report = bind(source)
+        .read("reader", &inputs, deadline)
+        .await
+        .unwrap();
+    let part = |part| match part {
+        Part::Answered(found) => Ok(*found),
+        Part::Failed(issue) => Err(issue),
+        Part::Choose(keys) => panic!("{keys:?}"),
+    };
+    report.entries.into_iter().map(part).collect()
 }
 
 async fn read(source: &AudioSilo, market: &str, asins: &[&str]) -> Report {
@@ -292,7 +371,29 @@ async fn exact_match_maps_every_field() {
     let entry = &report.entries[0];
     assert_eq!(entry.actual.as_ref(), Some(&entry.requested));
     let record = entry.result.as_ref().unwrap();
-    assert_eq!(record.revision.as_deref(), Some(&b"audiosilo:book/rec"[..]));
+    assert_eq!(record.revision, None, "AudioSilo states no version");
+    assert_eq!(record.evidence.origin, Origin::Provider);
+    assert_eq!(record.evidence.subject, Subject::Recording);
+    assert_eq!(
+        record.evidence.ids,
+        [
+            recording_id("book/rec"),
+            own("work", Subject::Work, "book"),
+            asin("uk", "B0UK000000"),
+            asin("us", ASIN),
+        ]
+    );
+    assert_eq!(record.evidence.path.len(), 1);
+    assert_eq!(record.evidence.path[0].from, asin("us", ASIN));
+    assert_eq!(record.evidence.path[0].to, recording_id("book/rec"));
+    assert_eq!(
+        record.evidence.regions,
+        Regions::Listings {
+            included: vec!["uk".into(), "us".into()],
+            excluded: vec![],
+            exhaustive: false,
+        }
+    );
 
     let fields = &record.fields;
     assert_eq!(fields.title.as_deref(), Some("Test"));
@@ -301,35 +402,49 @@ async fn exact_match_maps_every_field() {
         fields.description.as_deref(),
         Some("Community-written text.")
     );
-    assert_eq!(fields.language.as_deref(), Some("en"), "recording first");
-    assert_eq!(fields.runtime, Some(Runtime::Minutes(437)));
+    let spoken = fields.spoken.as_ref().unwrap();
+    assert_eq!(spoken.len(), 1, "the recording's language only");
+    assert_eq!(spoken[0].original, "en");
+    assert_eq!(spoken[0].tag.as_deref(), Some("en"));
+    let runtime = fields.runtime.as_ref().unwrap();
+    assert_eq!(runtime.original, "437");
+    assert_eq!(runtime.unit, Unit::Minutes);
+    assert_eq!(runtime.precision, Precision::Unknown);
+    assert_eq!(fields.abridged, Some(false));
+    assert_eq!(fields.first_published, Some(Date::Year(2021)));
     assert_eq!(fields.publisher.as_deref(), Some("Publisher of Record"));
-    assert_eq!(fields.release_date.as_deref(), Some("2023-09"));
-    assert_eq!(fields.isbn.as_deref(), Some("9798888439524"));
-    assert_eq!(
-        fields.images.as_ref().unwrap()["cover"],
-        "https://m.media-amazon.com/images/I/91ae0OAgZtL.jpg"
-    );
+    assert_eq!(fields.release_date, Some(Date::Month(2023, 9)));
+    assert_eq!(fields.isbns, Some(vec![isbn("9798888439524")]));
+    let cover = "https://m.media-amazon.com/images/I/91ae0OAgZtL.jpg";
+    let images = fields.images.as_ref().unwrap();
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].kind, "cover");
+    assert_eq!(images[0].reference, ImageRef::Url(cover.into()));
+    assert_eq!(fields.display().images["cover"], cover);
     assert_eq!(fields.categories, None, "genres are not categories");
     assert_eq!(fields.contributors, None);
 
     let authors = fields.authors.as_ref().unwrap();
     let names: Vec<_> = authors.iter().map(|a| a.name.as_deref()).collect();
     assert_eq!(names, [Some("Writer"), None, Some("")]);
-    assert_eq!(authors[1].id.as_deref(), Some("nameless"));
-    assert!(authors.iter().all(|a| a.role.is_none()));
+    assert_eq!(
+        authors[1].ids,
+        [own("person", Subject::Contributor, "nameless")]
+    );
+    assert!(authors.iter().all(|a| a.roles.is_none()));
     let narrators = fields.narrators.as_ref().unwrap();
     assert_eq!(narrators[0].name.as_deref(), Some("Reader"));
-    assert_eq!(narrators[0].id.as_deref(), Some("reader"));
+    assert_eq!(
+        narrators[0].ids,
+        [own("person", Subject::Contributor, "reader")]
+    );
 
     let series = fields.series.as_ref().unwrap();
     let positions: Vec<_> = series.iter().map(|s| s.position.as_deref()).collect();
     assert_eq!(positions, [Some("2.5"), Some("3"), Some("1")]);
-    assert_eq!(
-        series[2].id.as_deref(),
-        Some("alt"),
-        "variant order kept last"
-    );
+    assert_eq!(series[2].ids, [own("series", Subject::Series, "alt")]);
+    let alternative: Vec<_> = series.iter().map(|s| s.alternative_order).collect();
+    assert_eq!(alternative, [None, None, Some(true)]);
     assert!(series.iter().all(|s| s.sort.is_none()));
 
     assert_eq!(
@@ -369,20 +484,29 @@ async fn questionable_values_are_left_out() {
     rec["isbn"] = json!(["9780000000001", "9780000000002"]);
     rec["cover_url"] = json!("javascript:alert(1)");
     rec["runtime_min"] = json!(437.5);
+    rec["abridgement"] = json!("partly");
     rec.as_object_mut().unwrap().remove("language");
     let server = catalogue(work("book", json!([rec])));
     let fields = one(&server.provider(), "us").await.unwrap().fields;
-    assert_eq!(fields.isbn, None, "several ISBNs");
+    assert_eq!(
+        fields.isbns,
+        Some(vec![isbn("9780000000001"), isbn("9780000000002")]),
+        "every ISBN"
+    );
+    assert_eq!(fields.abridged, None, "unknown abridgement");
     assert_eq!(fields.images, None, "javascript: cover");
     assert_eq!(fields.runtime, None, "fractional runtime");
-    assert_eq!(fields.language.as_deref(), Some("de"), "work language");
+    assert_eq!(fields.spoken, None, "the work's language is not spoken");
 
     let mut rec = recording("rec", &[("us", ASIN)]);
     rec["isbn"] = json!([]);
+    rec.as_object_mut().unwrap().remove("abridgement");
+    rec["abridged"] = json!(true);
     rec["cover_url"] = json!("http://m.media-amazon.com/images/I/x.jpg");
     let server = catalogue(work("book", json!([rec])));
     let fields = one(&server.provider(), "us").await.unwrap().fields;
-    assert_eq!(fields.isbn, None, "no ISBN");
+    assert_eq!(fields.isbns, Some(vec![]), "explicitly no ISBN");
+    assert_eq!(fields.abridged, Some(true), "the older flag");
     assert_eq!(fields.images, None, "plain http cover");
 
     // The checked URL is returned, not the raw text around it.
@@ -390,11 +514,8 @@ async fn questionable_values_are_left_out() {
     rec["cover_url"] = json!(" https://exa\tmple.com/x\n.jpg ");
     let server = catalogue(work("book", json!([rec])));
     let fields = one(&server.provider(), "us").await.unwrap().fields;
-    let cover = fields
-        .images
-        .as_ref()
-        .and_then(|images| images.get("cover"));
-    assert_eq!(cover.map(String::as_str), Some("https://example.com/x.jpg"));
+    let images = fields.display().images;
+    assert_eq!(images["cover"], "https://example.com/x.jpg");
 
     let mut rec = recording("rec", &[("us", ASIN)]);
     rec["cover_url"] = json!("https://good.example\n@evil.example/x.jpg");
@@ -419,6 +540,48 @@ async fn other_market_is_a_mismatch() {
     assert_eq!(report.entries[0].result, Err(Issue::Mismatch));
     assert_eq!(report.entries[0].actual, None);
     assert!(!report.complete());
+
+    // A host that reads findings still sees what AudioSilo has.
+    let found = findings(&server.provider(), &[asin("us", ASIN)]).await;
+    let found = found[0].as_ref().unwrap();
+    assert_eq!(found.candidates.len(), 1);
+    assert_eq!(found.candidates[0].usage, Use::Blocked);
+    assert!(found.automatic().is_none());
+}
+
+/// AudioSilo has thousands of recordings with several ASINs in one region.
+#[tokio::test]
+async fn several_asins_in_one_region_do_not_conflict() {
+    let second = "B0SECOND00";
+    let doc = work(
+        "book",
+        json!([recording(
+            "rec",
+            &[("us", ASIN), ("us", second), ("de", ASIN), ("de", second)]
+        )]),
+    );
+    let server = Server::start(move |target| match target {
+        "/api/v1/works/book" => Reply::ok(&doc),
+        t if t.starts_with("/api/v1/lookup") => hit("book", "rec"),
+        _ => Reply::error(404),
+    });
+    for market in ["us", "de"] {
+        let report = read(&server.provider(), market, &[ASIN, second]).await;
+        assert!(report.complete(), "{market}: {report:?}");
+        for entry in &report.entries {
+            assert_eq!(entry.actual.as_ref(), Some(&entry.requested));
+        }
+    }
+    // A library product of another region is no contradiction either.
+    let found = findings(&server.provider(), &[asin("us", ASIN)]).await;
+    let record = &found[0].as_ref().unwrap().candidates[0].record;
+    let target = audible_domain::library::metadata::evidence::Target {
+        product: asin("de", second),
+        recordings: vec![],
+        edition_numbers: vec![],
+    };
+    let assessment = record.assess(None, Some(&target));
+    assert_ne!(assessment.identity, Relation::Conflict);
 }
 
 #[tokio::test]
@@ -442,8 +605,96 @@ async fn episodes_are_not_supported() {
         parent: None,
     }];
     let report = read_keys(&server.provider(), "us", &keys).await;
-    assert_eq!(report.entries[0].result, Err(Issue::Mismatch));
+    assert_eq!(report.entries[0].result, Err(Issue::Unsupported));
+
+    // `Sources` declares its own capabilities, so the adapter is asked.
+    let choice = Selection::Custom(SELECTION_ID.into());
+    let mut sources = Sources::new("reader", require("us").unwrap()).unwrap();
+    let provider = Profiled::new("reader", server.provider());
+    sources.bind(choice.clone(), provider).unwrap();
+    let deadline = within(Duration::from_secs(20));
+    let snapshot = sources.read(choice, &keys, deadline).await.unwrap();
+    assert_eq!(snapshot.report.interrupted, None);
+    assert_eq!(snapshot.report.entries[0].result, Err(Issue::Unsupported));
     assert!(server.targets().is_empty());
+}
+
+#[tokio::test]
+async fn sources_read_titles() {
+    let server = catalogue(standard());
+    let choice = Selection::Custom(SELECTION_ID.into());
+    let mut sources = Sources::new("reader", require("us").unwrap()).unwrap();
+    let provider = Profiled::new("reader", server.provider());
+    sources.bind(choice.clone(), provider).unwrap();
+    let deadline = within(Duration::from_secs(20));
+    let snapshot = sources
+        .read(choice, &titles(&[ASIN]), deadline)
+        .await
+        .unwrap();
+    assert!(snapshot.report.complete(), "{snapshot:?}");
+}
+
+#[test]
+fn capabilities_cover_regional_titles_only() {
+    let accepts = |id: Id| (capabilities().accepts)(&Identifier::Assigned(id));
+    let title = asin("us", ASIN);
+    assert!(accepts(title.clone()));
+    for other in [
+        Id {
+            issuer: "audiosilo".into(),
+            ..title.clone()
+        },
+        Id {
+            scheme: "sku".into(),
+            ..title.clone()
+        },
+        Id {
+            subject: Subject::Episode,
+            ..title.clone()
+        },
+        Id {
+            scope: Scope::Global,
+            ..title.clone()
+        },
+        Id {
+            scope: Scope::Region("gb".into()),
+            ..title.clone()
+        },
+        Id {
+            scope: Scope::Region("US".into()),
+            ..title
+        },
+    ] {
+        assert!(!accepts(other.clone()), "{other:?}");
+    }
+    assert!(!(capabilities().accepts)(&Identifier::Isbn(isbn(
+        "9798888439524"
+    ))));
+}
+
+#[tokio::test]
+async fn passes_the_provider_contract() {
+    let server = catalogue(standard());
+    let binding = bind(&server.provider());
+    let expected = one(&server.provider(), "us").await.unwrap();
+    let key = Identifier::Assigned(asin("us", ASIN));
+    contract::check(&binding, "reader", input(key), &expected).await;
+    contract::basic(&binding, require("us").unwrap(), Key::Title(ASIN.into())).await;
+}
+
+/// One call can ask for an ASIN twice and in several marketplaces.
+#[tokio::test]
+async fn parts_for_one_asin_share_a_lookup() {
+    let server = catalogue(standard());
+    let wanted = [asin("us", ASIN), asin("uk", ASIN), asin("us", ASIN)];
+    let found = findings(&server.provider(), &wanted).await;
+    let usage: Vec<Use> = found
+        .iter()
+        .map(|f| f.as_ref().unwrap().candidates[0].usage)
+        .collect();
+    // uk lists another ASIN for this recording.
+    assert_eq!(usage, [Use::Confirmed, Use::Conflict, Use::Confirmed]);
+    assert_eq!(server.targets().len(), 2);
 }
 
 #[tokio::test]
@@ -525,13 +776,13 @@ async fn single_failures_do_not_stop_the_batch() {
     );
 }
 
-async fn batch_stops_on(status: u16) {
+async fn batch_stops_on(status: u16, issue: Issue) {
     let server = Server::always(Reply::error(status).header("Retry-After", "1"));
     let asins: Vec<String> = (0..12).map(|n| format!("B{n:09}")).collect();
     let asins: Vec<&str> = asins.iter().map(String::as_str).collect();
     let report = read(&server.provider(), "us", &asins).await;
-    assert_eq!(report.interrupted, Some(Issue::Unavailable), "{status}");
-    assert_eq!(results(&report), vec![Err(Issue::Unavailable); 12]);
+    assert_eq!(report.interrupted, Some(issue), "{status}");
+    assert_eq!(results(&report), vec![Err(issue); 12]);
     assert!(!report.complete());
     // Only the lookups already in flight when the first answer arrived.
     let lookups = server.count("/api/v1/lookup");
@@ -541,12 +792,12 @@ async fn batch_stops_on(status: u16) {
 
 #[tokio::test]
 async fn rate_limit_stops_the_batch() {
-    batch_stops_on(429).await;
+    batch_stops_on(429, Issue::RateLimited).await;
 }
 
 #[tokio::test]
 async fn unavailable_service_stops_the_batch() {
-    batch_stops_on(503).await;
+    batch_stops_on(503, Issue::Unavailable).await;
 }
 
 #[tokio::test]
@@ -569,9 +820,9 @@ async fn rows_before_a_stop_are_kept() {
         _ => Reply::error(429).after(Duration::from_millis(500)),
     });
     let report = read(&server.provider(), "us", &[ASIN, "B000000002"]).await;
-    assert_eq!(report.interrupted, Some(Issue::Unavailable));
+    assert_eq!(report.interrupted, Some(Issue::RateLimited));
     assert!(report.entries[0].result.is_ok(), "{report:?}");
-    assert_eq!(report.entries[1].result, Err(Issue::Unavailable));
+    assert_eq!(report.entries[1].result, Err(Issue::RateLimited));
 }
 
 #[tokio::test]
@@ -596,7 +847,7 @@ async fn retired_slug_is_followed_once_by_its_body() {
     });
     let record = one(&server.provider(), "us").await.unwrap();
     assert_eq!(record.fields.title.as_deref(), Some("Test"));
-    assert_eq!(record.revision.as_deref(), Some(&b"audiosilo:book/rec"[..]));
+    assert_eq!(record.evidence.ids[0], recording_id("book/rec"));
     assert_eq!(
         server.targets(),
         [
@@ -674,6 +925,17 @@ async fn ambiguous_recordings_are_duplicates() {
         one(&two_listed.provider(), "us").await,
         Err(Issue::Duplicate)
     );
+    // Both are reported, and neither is chosen for the host.
+    let found = findings(&two_listed.provider(), &[asin("us", ASIN)]).await;
+    let found = found[0].as_ref().unwrap();
+    assert_eq!(found.candidates.len(), 2);
+    assert!(found.automatic().is_none());
+    // A document cannot expand into any number of records.
+    let mut many = vec![recording("rec", &[("us", ASIN)])];
+    many.extend((0..8).map(|n| recording(&format!("rec{n}"), &[("us", ASIN)])));
+    let many = catalogue(work("book", json!(many)));
+    let found = findings(&many.provider(), &[asin("us", ASIN)]).await;
+    assert_eq!(found, [Err(Issue::Duplicate)]);
     let repeated_id = catalogue(work(
         "book",
         json!([recording("rec", &[("us", ASIN)]), recording("rec", &[])]),
@@ -721,10 +983,15 @@ async fn unlisted_policy_accepts_a_region_gap() {
     let report = read(&unlisted, "de", &["3837155668"]).await;
     let record = report.entries[0].result.as_ref().unwrap();
     assert_eq!(record.fields.title.as_deref(), Some("Der Astronaut"));
-    assert_eq!(
-        record.revision.as_deref(),
-        Some(&b"audiosilo:der-astronaut/richard-barenberg-2021"[..])
+    let recording = recording_id("der-astronaut/richard-barenberg-2021");
+    assert_eq!(record.evidence.ids[0], recording);
+    assert_eq!(record.evidence.path[0].from, asin("de", "3837155668"));
+    assert_eq!(record.evidence.path[0].to, recording);
+    assert!(
+        !record.evidence.ids.contains(&asin("de", "3837155668")),
+        "AudioSilo does not list it, and the record does not claim so"
     );
+    assert_eq!(report.entries[0].actual, None);
 }
 
 #[tokio::test]
@@ -759,33 +1026,29 @@ async fn editions_of_one_work_fetch_it_once() {
     );
     let report = read(&server.provider(), "us", &[ASIN, second]).await;
     assert!(report.complete(), "{report:?}");
-    let revisions: Vec<_> = report
+    let recordings: Vec<_> = report
         .entries
         .iter()
-        .map(|e| e.result.as_ref().unwrap().revision.clone().unwrap())
+        .map(|e| e.result.as_ref().unwrap().evidence.ids[0].clone())
         .collect();
     assert_eq!(
-        revisions,
-        [
-            b"audiosilo:book/rec".to_vec(),
-            b"audiosilo:book/rec2".to_vec()
-        ]
+        recordings,
+        [recording_id("book/rec"), recording_id("book/rec2")]
     );
     assert_eq!(server.count("/api/v1/lookup"), 2);
     assert_eq!(server.count("/api/v1/works/book"), 1);
 }
 
-/// audible-rs's `get` itself returns `Expired` for a passed deadline before
-/// it calls the provider, so this test cannot reach the adapter. The
-/// adapter's own guard is covered by the unit tests
-/// `answer_with_a_passed_deadline_starts_no_request` (lib.rs) and
-/// `passed_deadline_starts_no_request` (http.rs).
+/// audible-rs itself returns `Expired` for a passed deadline before it calls
+/// the provider, so this test cannot reach the adapter. The adapter's own
+/// guard is covered by `passed_deadline_starts_no_request` (http.rs).
 #[tokio::test]
 async fn passed_deadline_is_refused_before_the_provider_runs() {
     let server = catalogue(standard());
     let passed = Deadline::new(Duration::ZERO, clock);
     let result = get(
-        &server.provider(),
+        &bind(&server.provider()),
+        "reader",
         require("us").unwrap(),
         &titles(&[ASIN]),
         passed,
@@ -800,7 +1063,8 @@ async fn stalled_server_expires_within_the_deadline() {
     let server = Server::always(Reply::stalled());
     let started = Instant::now();
     let report = get(
-        &server.provider(),
+        &bind(&server.provider()),
+        "reader",
         require("us").unwrap(),
         &titles(&[ASIN]),
         within(Duration::from_millis(300)),

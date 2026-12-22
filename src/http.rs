@@ -15,7 +15,7 @@ const LIMIT: usize = 2 * 1024 * 1024;
 /// Why a request produced no usable document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Fail {
-    /// This key fails; the batch goes on.
+    /// This ASIN fails; the batch goes on.
     Key(Issue),
     /// The batch stops; no further request is started.
     Stop(Issue),
@@ -57,12 +57,16 @@ pub(crate) fn origin(text: &str) -> Result<String, &'static str> {
 
 impl AudioSilo {
     /// `GET /api/v1/lookup?asin=…`. A JSON 404 means the ASIN is not in the
-    /// catalogue.
-    pub(crate) async fn lookup(&self, asin: &str, deadline: Deadline) -> Result<Value, Fail> {
+    /// catalogue: `None`.
+    pub(crate) async fn resolve(
+        &self,
+        asin: &str,
+        deadline: Deadline,
+    ) -> Result<Option<Value>, Fail> {
         let url = format!("{}/api/v1/lookup", self.origin);
         match self.get(&url, Some(("asin", asin)), deadline).await? {
-            Reply::Found(hit) => Ok(hit),
-            Reply::NotFound => Err(Fail::Key(Issue::Missing)),
+            Reply::Found(hit) => Ok(Some(hit)),
+            Reply::NotFound => Ok(None),
             // Lookup does not take ids, so it never answers 301.
             Reply::Moved(_) => Err(Fail::Key(Issue::Unavailable)),
         }
@@ -163,9 +167,8 @@ async fn exchange(request: reqwest::RequestBuilder) -> Result<Reply, Fail> {
         StatusCode::BAD_REQUEST => Err(Fail::Key(Issue::Malformed)),
         // Rate limited, or no data loaded yet: every further request would
         // fail the same way. Retry-After is not honoured; the host decides.
-        StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => {
-            Err(Fail::Stop(Issue::Unavailable))
-        }
+        StatusCode::TOO_MANY_REQUESTS => Err(Fail::Stop(Issue::RateLimited)),
+        StatusCode::SERVICE_UNAVAILABLE => Err(Fail::Stop(Issue::Unavailable)),
         _ => Err(Fail::Key(Issue::Unavailable)),
     }
 }
@@ -212,7 +215,7 @@ async fn read(response: &mut reqwest::Response) -> Result<Option<Vec<u8>>, Fail>
 
 type Pending<'a> = Shared<BoxFuture<'a, Result<Arc<Value>, Fail>>>;
 
-/// The work documents of one `fetch` call, so several editions of one work
+/// The work documents of one `lookup` call, so several editions of one work
 /// fetch it once, even when their lookups finish at the same time.
 #[derive(Default)]
 pub(crate) struct Works<'a> {
@@ -283,7 +286,7 @@ mod tests {
             .unwrap();
         let deadline = Deadline::new(Duration::ZERO, zero);
         assert_eq!(
-            source.lookup("B012345678", deadline).await.err(),
+            source.resolve("B012345678", deadline).await.err(),
             Some(Fail::Stop(Issue::Expired))
         );
     }

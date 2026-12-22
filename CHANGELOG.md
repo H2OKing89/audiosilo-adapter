@@ -4,7 +4,39 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the crate stays on
 0.x (see "Versioning" in the README).
 
-## [0.1.0] - Unreleased
+## [0.2.0] - 2026-12-22
+
+Built against audible-rs rev `baf3ef9` (0.1.0-alpha.13), whose provider
+interface replaces the one 0.1.0 used. Hosts on `797911b` stay on 0.1.0.
+
+### Changed
+
+- **Breaking:** implements `Provider::lookup` instead of `Provider::fetch`.
+  `AUDIBLE_RS_REV` and the documented `rev` are now the full commit SHA.
+- The AudioSilo work and recording ids, the regional ASINs and the listed
+  regions are in `Record::evidence`; `Record::revision` is `None`.
+- audible-rs now judges the marketplace from that evidence. The adapter
+  returns a recording that is not listed for the requested region with what
+  AudioSilo states, instead of `Mismatch`. `details::get` and `Sources::read`
+  still report `Mismatch`.
+- Several recordings that list the same regional ASIN are all returned.
+- Episodes are `Unsupported` (was `Mismatch`), and `429` is `RateLimited`
+  (was `Unavailable`).
+- `Fields::spoken` uses only the recording's language, no longer the work's
+  as a fallback.
+- Every ISBN is mapped, not only a single one.
+- Parts that ask for the same ASIN share one lookup.
+- Hosts, tests and the example need only `audible-application` and
+  `audible-domain`, no longer the `audible-rs` facade.
+
+### Added
+
+- `capabilities()`, for `Binding::public`.
+- Field mapping: `first_published`, `abridged` and
+  `Series::alternative_order`.
+- audible-rs's provider contract suite runs against the adapter.
+
+## [0.1.0] - 2026-12-19
 
 First release, built against audible-rs rev `797911b` (0.1.0-alpha.13) and
 AudioSilo API v1.

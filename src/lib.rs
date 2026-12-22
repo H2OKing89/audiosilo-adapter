@@ -5,39 +5,77 @@ mod mapping;
 
 use audible_application::{
     deadline::Deadline,
-    library::details::{Answers, Issue, Key, Provider, Record},
+    library::details::{
+        Issue, Provider,
+        policy::Capabilities,
+        port::{Answer, Lookup},
+    },
 };
-use audible_domain::marketplace::Locale;
+use audible_domain::{
+    library::metadata::identity::{Id, Identifier, Scope, Subject},
+    marketplace,
+};
 use futures_util::{StreamExt, stream};
-use std::{fmt, time::Duration};
+use std::{collections::HashMap, fmt, time::Duration};
 
 /// The public AudioSilo Meta deployment.
 pub const DEFAULT_ORIGIN: &str = "https://meta.audiosilo.app";
 
-/// A suggested id for binding the provider with
-/// `Selection::Custom(SELECTION_ID.into())`. Any non-blank id works.
+/// A suggested source name for `Binding::public`, or id for
+/// `Selection::Custom`. Any non-blank name works. It is also the `issuer` of
+/// every AudioSilo identifier in the returned records.
 pub const SELECTION_ID: &str = "audiosilo";
 
-/// The audible-rs revision this release is built and tested against, spelled
-/// exactly as `rev` in this crate's manifest. A host must use the same git
-/// URL and the same spelling (see the README).
-pub const AUDIBLE_RS_REV: &str = "797911b";
+/// The full SHA of the audible-rs commit this release is built and tested
+/// against, spelled exactly as `rev` in this crate's manifest. A host must
+/// use the same git URL and the same spelling (see the README).
+pub const AUDIBLE_RS_REV: &str = "baf3ef9669d97f759c5f77c336d55c3231220996";
 
-/// How many keys are looked up at once within one `fetch` call.
+/// How many ASINs are looked up at once within one `lookup` call.
 const CONCURRENCY: usize = 4;
 
 /// The time allowed for opening a connection. The deadline of each call
 /// still bounds every request, including this.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// What the provider can look up, for `Binding::public` or
+/// `Binding::private`: Audible title ASINs scoped to a marketplace that
+/// audible-rs knows, as `details::product::id` builds them.
+///
+/// Episodes, ISBNs and search terms are not supported.
+pub fn capabilities() -> Capabilities {
+    Capabilities {
+        accepts: |key| title(key).is_some(),
+        ..Capabilities::default()
+    }
+}
+
+/// The regional title ASIN in a key, if it is one.
+fn title(key: &Identifier) -> Option<(&Id, &str)> {
+    let Identifier::Assigned(id) = key else {
+        return None;
+    };
+    let Scope::Region(region) = &id.scope else {
+        return None;
+    };
+    let known = marketplace::find(region).is_some_and(|l| l.country_code == region);
+    (id.issuer == mapping::AUDIBLE
+        && id.scheme == mapping::ASIN
+        && id.subject == Subject::Product
+        && known)
+        .then_some((id, region))
+}
+
 /// An audible-rs metadata [`Provider`] backed by the AudioSilo Meta API.
 ///
 /// For each requested title ASIN it asks `GET /api/v1/lookup?asin=…` which
 /// work and recording carry the ASIN, reads the whole work with
-/// `GET /api/v1/works/{id}`, and answers only if that recording lists the
-/// ASIN for the requested marketplace (see [`RegionPolicy`]). Each situation
-/// and the [`Issue`] it produces are listed in the README's "Behaviour"
-/// table; the mapped fields are listed in its "Field mapping" table.
+/// `GET /api/v1/works/{id}`, and answers with that recording and the ASINs
+/// and regions AudioSilo lists for it. audible-rs compares this evidence
+/// with the request, so a recording not listed for the requested
+/// marketplace is not used automatically (see [`RegionPolicy`]). Each
+/// situation and its result are listed in the README's "Behaviour" table;
+/// the mapped fields are listed in its "Field mapping" table.
 ///
 /// The provider never sends credentials or profile data: only the requested
 /// ASINs (and the work ids AudioSilo returns) reach the origin. It never
@@ -47,7 +85,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 ///
 /// # Panics
 ///
-/// [`Provider::fetch`] must run inside a Tokio runtime with both the IO and
+/// [`Provider::lookup`] must run inside a Tokio runtime with both the IO and
 /// the time driver enabled (for example built with `enable_all()`); Tokio
 /// panics otherwise.
 #[derive(Clone, Debug)]
@@ -76,8 +114,7 @@ impl AudioSilo {
     }
 }
 
-/// Which AudioSilo region listings prove that an ASIN belongs to the
-/// requested marketplace.
+/// Which AudioSilo evidence connects an ASIN to the requested marketplace.
 ///
 /// AudioSilo lists each recording's ASINs per region, using the same codes
 /// as audible-rs's `Locale::country_code` (`us`, `uk`, `de`, …). Its region
@@ -88,17 +125,20 @@ impl AudioSilo {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RegionPolicy {
-    /// The recording must list the ASIN under the requested marketplace's
-    /// region. Otherwise the answer is [`Issue::Mismatch`]. This is the
-    /// default.
+    /// Only a listing for the requested region does. Otherwise the record
+    /// carries just the regions AudioSilo lists: `Binding::read` reports it
+    /// with a usage that is never selected automatically (`Blocked`, or
+    /// `Conflict` or `Suggestion` if the region lists other ASINs; see the
+    /// README's "Results" table), and `details::get` and `Sources::read`
+    /// report [`Issue::Mismatch`]. This is the default.
     #[default]
     Listed,
-    /// As [`Listed`](Self::Listed), but also accept the recording that
-    /// AudioSilo's lookup named when it lists this exact ASIN only under
-    /// other regions and lists no ASIN at all for the requested region. A
-    /// recording that lists a different ASIN for the requested region is
-    /// still rejected. With this policy the `de` request for *Der Astronaut*
-    /// above is answered.
+    /// As [`Listed`](Self::Listed), but also trust AudioSilo's lookup, which
+    /// does not know regions, when the recording it named lists this exact
+    /// ASIN only under other regions and lists no ASIN at all for the
+    /// requested region. The record then links the requested product to the
+    /// recording (`Evidence::path`), which audible-rs accepts as proof. With
+    /// this policy the `de` request for *Der Astronaut* above is answered.
     Unlisted,
 }
 
@@ -156,7 +196,7 @@ impl Builder {
         self
     }
 
-    /// Which region listings are accepted. Defaults to
+    /// Which evidence connects an ASIN to a marketplace. Defaults to
     /// [`RegionPolicy::Listed`].
     pub fn region_policy(mut self, region_policy: RegionPolicy) -> Self {
         self.region_policy = region_policy;
@@ -214,111 +254,88 @@ impl fmt::Display for BuildError {
 
 impl std::error::Error for BuildError {}
 
-/// The outcome of one key: `Err` stops the whole batch with that issue,
-/// `Ok` is the row to record.
-type Answer = Result<Result<Record, Issue>, Issue>;
+/// The parts that ask for one ASIN, each with its requested id.
+type Parts<'a> = Vec<(Id, Lookup<'a>)>;
 
 impl AudioSilo {
-    async fn answer<'a>(
+    /// The work and recording AudioSilo names for an ASIN, or `None` if it
+    /// proves that the catalogue does not have it.
+    async fn find<'a>(
         &'a self,
         works: &http::Works<'a>,
-        market: Locale,
-        key: &Key,
+        asin: &str,
         deadline: Deadline,
-    ) -> Answer {
-        if deadline.has_passed() {
-            return Err(Issue::Expired);
-        }
-        if key.is_episode() {
-            // AudioSilo does not establish episode identity or parentage.
-            return Ok(Err(Issue::Mismatch));
-        }
-        if !mapping::plausible_asin(key.asin()) {
-            return Ok(Err(Issue::Invalid));
-        }
-        let hit = match self.lookup(key.asin(), deadline).await {
-            Ok(hit) => hit,
-            Err(http::Fail::Key(issue)) => return Ok(Err(issue)),
-            Err(http::Fail::Stop(issue)) => return Err(issue),
+    ) -> Result<Option<mapping::Found>, http::Fail> {
+        let Some(hit) = self.resolve(asin, deadline).await? else {
+            return Ok(None);
         };
-        let (work_id, recording_id) = match mapping::hit(&hit) {
-            Ok(ids) => ids,
-            Err(issue) => return Ok(Err(issue)),
-        };
-        let work = match works.get(self, work_id, deadline).await {
-            Ok(work) => work,
-            Err(http::Fail::Key(issue)) => return Ok(Err(issue)),
-            Err(http::Fail::Stop(issue)) => return Err(issue),
-        };
-        let found = mapping::Found {
-            work: &work,
-            recording_id,
-        };
-        Ok(found.record(
-            key.asin(),
-            market.country_code,
-            self.region_policy,
-            self.descriptions,
-        ))
+        let (work_id, recording_id) = mapping::hit(&hit).map_err(http::Fail::Key)?;
+        let work = works.get(self, work_id, deadline).await?;
+        Ok(Some(mapping::Found {
+            work,
+            recording_id: recording_id.to_owned(),
+        }))
     }
 }
 
 #[async_trait::async_trait]
 impl Provider for AudioSilo {
-    /// Looks up to four keys at once and records each answer as it
-    /// completes. Returns `Err` and starts no further request when the
-    /// deadline passes ([`Issue::Expired`]) or AudioSilo signals that the
-    /// whole batch cannot be served ([`Issue::Unavailable`]: 429, 503 or a
-    /// transport failure); rows recorded before stay.
-    async fn fetch(
-        &self,
-        market: Locale,
-        keys: &[Key],
-        answers: &mut Answers,
-        deadline: Deadline,
-    ) -> Result<(), Issue> {
-        let works = http::Works::default();
-        let works = &works;
-        // Indices rather than `&Key` keep the closure free of a higher-ranked
-        // lifetime, which the `Send` check of `async_trait` cannot prove.
-        let mut pending = stream::iter(0..keys.len())
-            .map(move |index| async move {
-                let key = &keys[index];
-                (key, self.answer(works, market, key, deadline).await)
-            })
-            .buffer_unordered(CONCURRENCY);
-        while let Some((key, answer)) = pending.next().await {
-            answers.record(market, key.clone(), answer?)?;
+    /// Looks up to four ASINs at once and finishes each part as its answer
+    /// arrives. Parts that ask for the same ASIN share one lookup.
+    ///
+    /// Returns `Err` and starts no further request when the deadline passes
+    /// ([`Issue::Expired`]) or AudioSilo signals that no request can be
+    /// served now ([`Issue::RateLimited`] for 429, [`Issue::Unavailable`]
+    /// for 503 or a transport failure); parts finished before stay answered.
+    async fn lookup(&self, parts: Vec<Lookup<'_>>, deadline: Deadline) -> Result<(), Issue> {
+        let mut asins: Vec<String> = Vec::new();
+        let mut waiting: Vec<Parts<'_>> = Vec::new();
+        let mut known: HashMap<String, usize> = HashMap::new();
+        for part in parts {
+            let id = match title(part.query()) {
+                None => Err(Issue::Unsupported),
+                Some((id, _)) if !mapping::plausible_asin(&id.value) => Err(Issue::Invalid),
+                Some((id, _)) => Ok(id.clone()),
+            };
+            match id {
+                Err(issue) => part.finish(Err(issue))?,
+                Ok(id) => {
+                    let index = *known.entry(id.value.clone()).or_insert_with(|| {
+                        asins.push(id.value.clone());
+                        waiting.push(Vec::new());
+                        asins.len() - 1
+                    });
+                    waiting[index].push((id, part));
+                }
+            }
+        }
+
+        let works = &http::Works::default();
+        let asins = &asins;
+        // Indices rather than `&String` keep the closure free of a
+        // higher-ranked lifetime, which the `Send` check of `async_trait`
+        // cannot prove.
+        let mut pending =
+            stream::iter(0..asins.len())
+                .map(move |index| async move {
+                    (index, self.find(works, &asins[index], deadline).await)
+                })
+                .buffer_unordered(CONCURRENCY);
+        while let Some((index, found)) = pending.next().await {
+            let found = match found {
+                Ok(found) => Ok(found),
+                Err(http::Fail::Key(issue)) => Err(issue),
+                Err(http::Fail::Stop(issue)) => return Err(issue),
+            };
+            for (id, part) in std::mem::take(&mut waiting[index]) {
+                let records = match &found {
+                    Ok(Some(found)) => found.records(&id, self.region_policy, self.descriptions),
+                    Ok(None) => Ok(Vec::new()),
+                    Err(issue) => Err(*issue),
+                };
+                part.finish(records.map(Answer::all))?;
+            }
         }
         Ok(())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use audible_domain::marketplace::require;
-
-    fn zero() -> Duration {
-        Duration::ZERO
-    }
-
-    /// The path `fetch` takes for every key. audible-rs's `get` refuses a
-    /// deadline that has already passed before it calls the provider, so
-    /// only a direct call reaches this guard.
-    #[tokio::test]
-    async fn answer_with_a_passed_deadline_starts_no_request() {
-        // Port 9 on loopback: a request would fail as Unavailable, not Expired.
-        let source = AudioSilo::builder()
-            .origin("http://127.0.0.1:9")
-            .build()
-            .unwrap();
-        let works = http::Works::default();
-        let key = Key::Title("B012345678".into());
-        let deadline = Deadline::new(Duration::ZERO, zero);
-        let answer = source
-            .answer(&works, require("us").unwrap(), &key, deadline)
-            .await;
-        assert_eq!(answer, Err(Issue::Expired));
     }
 }

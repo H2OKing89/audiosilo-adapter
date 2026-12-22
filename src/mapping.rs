@@ -1,13 +1,29 @@
 //! Which recording answers a key, and how AudioSilo's fields become
 //! audible-rs `Fields`.
-use crate::RegionPolicy;
+use crate::{RegionPolicy, SELECTION_ID};
 use audible_application::library::details::{Fields, Issue, Record};
-use audible_domain::library::{
-    Runtime,
-    metadata::{Contributor, Series},
+use audible_domain::library::metadata::{
+    evidence::{Evidence, Link, Origin, Regions},
+    fields::{
+        Contributor, Date, Description, DurationValue, Image, ImageRef, Language, Precision,
+        Series, TextFormat, Unit,
+    },
+    identity::{Id, Isbn, Medium, Scope, Subject},
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
+
+/// The namespace of regional ASINs, as `details::product::id` spells it.
+pub(crate) const AUDIBLE: &str = "audible";
+pub(crate) const ASIN: &str = "asin";
+
+/// The most recordings returned for one ASIN. Each repeats the work's
+/// fields, so a small document could otherwise expand without bound.
+/// AudioSilo's own data never lists a regional ASIN on more than one.
+const MAX_CANDIDATES: usize = 8;
 
 /// Audible ASINs are 10 uppercase ASCII letters or digits. AudioSilo's
 /// lookup is case-sensitive, so any other key would only produce a false
@@ -46,29 +62,26 @@ pub(crate) fn hit(hit: &Value) -> Result<(&str, &str), Issue> {
 }
 
 /// A work document and the recording that lookup named in it.
-pub(crate) struct Found<'a> {
-    pub(crate) work: &'a Value,
-    pub(crate) recording_id: &'a str,
+pub(crate) struct Found {
+    pub(crate) work: Arc<Value>,
+    pub(crate) recording_id: String,
 }
 
-impl Found<'_> {
-    /// The row for `asin` in the marketplace `region`.
-    pub(crate) fn record(
+impl Found {
+    /// The recordings that answer the regional ASIN `wanted`: every one that
+    /// lists it for the region, or else the one lookup named. Each carries
+    /// what AudioSilo states about it, never a copy of the request, so
+    /// audible-rs can judge the match.
+    pub(crate) fn records(
         &self,
-        asin: &str,
-        region: &str,
+        wanted: &Id,
         policy: RegionPolicy,
         descriptions: bool,
-    ) -> Result<Record, Issue> {
-        let recording = self.recording(asin, region, policy)?;
-        let work_id = self.work.get("id").and_then(Value::as_str).unwrap_or("");
-        Ok(Record {
-            fields: fields(self.work, recording, descriptions),
-            revision: Some(format!("audiosilo:{work_id}/{}", self.recording_id).into_bytes()),
-        })
-    }
-
-    fn recording(&self, asin: &str, region: &str, policy: RegionPolicy) -> Result<&Value, Issue> {
+    ) -> Result<Vec<Record>, Issue> {
+        let Scope::Region(region) = &wanted.scope else {
+            return Err(Issue::Unsupported);
+        };
+        let asin = wanted.value.as_str();
         let recordings: &[Value] = match self.work.get("recordings") {
             // The work has no recording yet.
             Some(Value::Null) => &[],
@@ -76,28 +89,114 @@ impl Found<'_> {
             // Missing, or neither an array nor null.
             _ => return Err(Issue::Malformed),
         };
-        let named = |r: &&Value| r.get("id").and_then(Value::as_str) == Some(self.recording_id);
+        let is_named =
+            |r: &&Value| r.get("id").and_then(Value::as_str) == Some(self.recording_id.as_str());
+        let mut same_id = recordings.iter().filter(is_named);
+        // Lookup and the work must agree on the recording and its ASIN.
+        let named = same_id.next().ok_or(Issue::Mismatch)?;
+        if same_id.next().is_some() {
+            return Err(Issue::Duplicate);
+        }
+        if !listings(named).any(|(a, _)| a == asin) {
+            return Err(Issue::Mismatch);
+        }
         let listed: Vec<&Value> = recordings
             .iter()
             .filter(|r| listings(r).any(|(a, g)| a == asin && g == region))
             .collect();
-        if listed.len() > 1 || recordings.iter().filter(named).count() > 1 {
+        if listed.is_empty() {
+            let trusted =
+                policy == RegionPolicy::Unlisted && !listings(named).any(|(_, g)| g == region);
+            return Ok(vec![self.record(named, wanted, trusted, descriptions)]);
+        }
+        if !listed.iter().any(is_named) {
+            return Err(Issue::Mismatch);
+        }
+        if listed.len() > MAX_CANDIDATES {
             return Err(Issue::Duplicate);
         }
-        if let [recording] = listed[..] {
-            // Lookup and the region listing must agree on the recording.
-            return Some(recording).filter(named).ok_or(Issue::Mismatch);
-        }
-        if policy == RegionPolicy::Unlisted {
-            let recording = recordings.iter().find(named).ok_or(Issue::Mismatch)?;
-            if listings(recording).any(|(a, _)| a == asin)
-                && !listings(recording).any(|(_, g)| g == region)
-            {
-                return Ok(recording);
-            }
-        }
-        Err(Issue::Mismatch)
+        Ok(listed
+            .into_iter()
+            .map(|r| self.record(r, wanted, is_named(&r), descriptions))
+            .collect())
     }
+
+    /// `linked` states that lookup's step from the wanted product to this
+    /// recording holds for the wanted region.
+    fn record(&self, recording: &Value, wanted: &Id, linked: bool, descriptions: bool) -> Record {
+        let work = self.work.get("id").and_then(Value::as_str).unwrap_or("");
+        let id = recording.get("id").and_then(Value::as_str).unwrap_or("");
+        // A recording id is unique only within its work.
+        let this = own("recording", Subject::Recording, format!("{work}/{id}"));
+        let mut ids = vec![this.clone(), own("work", Subject::Work, work.to_owned())];
+        let mut regions: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for (asin, region) in listings(recording) {
+            regions.entry(region).or_default().insert(asin);
+        }
+        for (region, asins) in &regions {
+            // Thousands of recordings list several ASINs for one region, but
+            // audible-rs takes two ids that differ only in their value for a
+            // conflict. So of several, report only the wanted one.
+            let scope = Scope::Region((*region).to_owned());
+            let asin = if scope == wanted.scope && asins.contains(wanted.value.as_str()) {
+                Some(wanted.value.as_str())
+            } else {
+                asins.first().copied().filter(|_| asins.len() == 1)
+            };
+            ids.extend(asin.map(|asin| Id {
+                issuer: AUDIBLE.into(),
+                scheme: ASIN.into(),
+                subject: Subject::Product,
+                value: asin.to_owned(),
+                scope,
+                parent: None,
+            }));
+        }
+        let included = regions.keys().map(|r| (*r).to_owned()).collect();
+        let path = linked.then(|| Link {
+            from: wanted.clone(),
+            to: this,
+        });
+        Record {
+            fields: fields(&self.work, recording, descriptions),
+            evidence: Evidence {
+                origin: Origin::Provider,
+                ids,
+                subject: Subject::Recording,
+                path: path.into_iter().collect(),
+                regions: Regions::Listings {
+                    included,
+                    excluded: Vec::new(),
+                    // AudioSilo's region lists are known to have gaps.
+                    exhaustive: false,
+                },
+            },
+            // AudioSilo states no version of a record.
+            revision: None,
+            relevance: None,
+        }
+    }
+}
+
+/// An identifier AudioSilo assigns.
+fn own(scheme: &str, subject: Subject, value: String) -> Id {
+    Id {
+        issuer: SELECTION_ID.into(),
+        scheme: scheme.into(),
+        subject,
+        value,
+        scope: Scope::Global,
+        parent: None,
+    }
+}
+
+/// The `id` of a person or series; an empty one identifies nothing.
+fn ids(v: &Value, scheme: &str, subject: Subject) -> Vec<Id> {
+    text(v, "id")
+        .map(|id| own(scheme, subject, id))
+        .filter(Id::valid)
+        .into_iter()
+        .collect()
 }
 
 /// The `(asin, region)` pairs a recording lists.
@@ -123,8 +222,9 @@ fn people(v: &Value, key: &str) -> Option<Vec<Contributor>> {
             .iter()
             .map(|person| Contributor {
                 name: text(person, "name"),
-                id: text(person, "id"),
-                role: None,
+                ids: ids(person, "person", Subject::Contributor),
+                // The work document does not state roles.
+                roles: None,
             })
             .collect(),
     )
@@ -156,10 +256,43 @@ fn cover(recording: &Value) -> Option<String> {
     .then(|| url.into())
 }
 
-fn isbn(recording: &Value) -> Option<String> {
-    match recording.get("isbn")?.as_array()?.as_slice() {
-        [Value::String(isbn)] => Some(isbn.clone()),
-        _ => None,
+/// Every ISBN of the recording, as AudioSilo spells it. The API leaves out
+/// the marketplace of an ISBN even when AudioSilo knows it.
+fn isbns(recording: &Value) -> Option<Vec<Isbn>> {
+    Some(
+        recording
+            .get("isbn")?
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|isbn| Isbn {
+                original: isbn.to_owned(),
+                medium: Medium::Audio,
+                subject: Subject::Edition,
+                scope: Scope::Unknown,
+            })
+            .collect(),
+    )
+}
+
+/// `abridgement` states both cases; the older `abridged` appears only when
+/// true. Anything else is unknown.
+fn abridged(recording: &Value) -> Option<bool> {
+    match recording.get("abridgement").and_then(Value::as_str) {
+        Some("abridged") => Some(true),
+        Some("unabridged") => Some(false),
+        _ => recording
+            .get("abridged")
+            .and_then(Value::as_bool)
+            .filter(|abridged| *abridged),
+    }
+}
+
+fn language(tag: String) -> Language {
+    Language {
+        original: tag.clone(),
+        // AudioSilo states languages as BCP 47 tags.
+        tag: Some(tag).filter(|tag| !tag.is_empty()),
     }
 }
 
@@ -168,29 +301,55 @@ fn fields(work: &Value, recording: &Value, descriptions: bool) -> Fields {
         // AudioSilo lists primary series before variant reading orders.
         all.iter()
             .map(|s| Series {
-                id: text(s, "id"),
+                ids: ids(s, "series", Subject::Series),
                 name: text(s, "name"),
                 position: position(s),
                 sort: None,
+                // Also left out by older AudioSilo data, so its absence
+                // does not prove a primary series.
+                alternative_order: s.get("ordering_of").map(|_| true),
             })
             .collect()
     });
     Fields {
         title: text(work, "title"),
         subtitle: text(work, "subtitle"),
-        description: descriptions.then(|| text(work, "description")).flatten(),
-        language: text(recording, "language").or_else(|| text(work, "language")),
+        description: descriptions
+            .then(|| text(work, "description"))
+            .flatten()
+            .map(|text| Description {
+                text,
+                format: TextFormat::Unknown,
+                language: None,
+            }),
+        spoken: text(recording, "language").map(|tag| vec![language(tag)]),
         runtime: recording
             .get("runtime_min")
             .and_then(Value::as_i64)
-            .map(Runtime::Minutes),
+            .map(|minutes| DurationValue {
+                original: minutes.to_string(),
+                unit: Unit::Minutes,
+                precision: Precision::Unknown,
+            }),
         publisher: text(recording, "publisher"),
-        release_date: text(recording, "release_date"),
-        isbn: isbn(recording),
+        release_date: text(recording, "release_date").map(Date::from),
+        first_published: text(work, "first_published").map(Date::from),
+        abridged: abridged(recording),
+        isbns: isbns(recording),
         authors: people(work, "authors"),
         narrators: people(recording, "narrators"),
         series,
-        images: cover(recording).map(|url| BTreeMap::from([("cover".to_owned(), url)])),
+        images: cover(recording).map(|url| {
+            vec![Image {
+                kind: "cover".into(),
+                reference: ImageRef::Url(url),
+                origin: SELECTION_ID.into(),
+                width: None,
+                height: None,
+                // `Fields::display` shows only labelled images.
+                label: Some("cover".into()),
+            }]
+        }),
         ..Fields::default()
     }
 }
