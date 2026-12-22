@@ -1,6 +1,6 @@
 [package]
 name = "audiosilo-adapter"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Third-party metadata provider for audible-rs that reads the AudioSilo Meta catalogue"
 readme = "README.md"
@@ -14,10 +14,10 @@ unexpected_cfgs = "forbid"
 unused_variables = "deny"
 
 [dependencies]
-# The git URL and the 7-character rev must be spelled exactly as the host
+# The git URL and the full commit SHA must be spelled exactly as the host
 # spells them, or Cargo builds two copies of these crates (see README).
-audible-application = { git = "https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git", rev = "797911b" }
-audible-domain = { git = "https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git", rev = "797911b" }
+audible-application = { git = "https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git", rev = "baf3ef9669d97f759c5f77c336d55c3231220996" }
+audible-domain = { git = "https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git", rev = "baf3ef9669d97f759c5f77c336d55c3231220996" }
 async-trait = "0.1"
 futures-util = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "query"] }
@@ -25,8 +25,8 @@ serde_json = "1"
 tokio = { version = "1", features = ["time"] }
 
 [dev-dependencies]
-# Only the live tests and the example need the facade (installation::CallBudget).
-audible-rs = { git = "https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git", rev = "797911b", default-features = false }
+# The provider contract suite.
+audible-application = { git = "https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git", rev = "baf3ef9669d97f759c5f77c336d55c3231220996", features = ["contract"] }
 tokio = { version = "1", features = ["rt", "macros", "time"] }
 
 [workspace]

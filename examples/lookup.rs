@@ -1,22 +1,25 @@
 //! Looks up title ASINs in the live AudioSilo catalogue through audible-rs.
 //!
 //! `cargo run --example lookup -- <market> <ASIN>... [--unlisted]`
-use audible_rs::{
-    application::{
-        account::identity::Profiled,
-        deadline::Deadlines,
-        library::details::{
-            Key, Record,
-            sources::{Selection, Sources},
-        },
-    },
-    domain::{library::metadata::Contributor, marketplace::require},
-    installation::CallBudget,
+use audible_application::{
+    deadline::Deadline,
+    library::details::{Key, Provider, Record, flow::Binding, get},
 };
-use audiosilo_adapter::{AudioSilo, RegionPolicy, SELECTION_ID};
-use std::{process::ExitCode, time::Duration};
+use audible_domain::{library::metadata::Contributor, marketplace::require};
+use audiosilo_adapter::{AudioSilo, RegionPolicy, SELECTION_ID, capabilities};
+use std::{
+    process::ExitCode,
+    sync::{Arc, OnceLock},
+    time::{Duration, Instant},
+};
 
-const PROFILE: &str = "example";
+const READER: &str = "example";
+
+/// The host's monotonic clock, against which deadlines are measured.
+fn clock() -> Duration {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed()
+}
 
 fn main() -> ExitCode {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
@@ -50,13 +53,12 @@ async fn run(
         RegionPolicy::Listed
     };
     let provider = AudioSilo::builder().region_policy(policy).build()?;
-    let selection = Selection::Custom(SELECTION_ID.into());
-    let mut sources = Sources::new(PROFILE, require(market)?)?;
-    sources.bind(selection.clone(), Profiled::new(PROFILE, provider))?;
+    // A public, credential-free source: no profile or installation needed.
+    let lookup = Some(Arc::new(provider) as Arc<dyn Provider>);
+    let binding = Binding::public(SELECTION_ID, capabilities(), lookup, None);
     let keys: Vec<Key> = asins.iter().map(|asin| Key::Title(asin.clone())).collect();
-    let budget = CallBudget::new(Duration::from_secs(30), None);
-    let snapshot = sources.read(selection, &keys, budget.next()).await?;
-    let report = snapshot.report;
+    let deadline = Deadline::new(clock() + Duration::from_secs(30), clock);
+    let report = get(&binding, READER, require(market)?, &keys, deadline).await?;
     println!("market: {}", report.market.country_code);
     println!("complete: {}", report.complete());
     if let Some(issue) = report.interrupted {
@@ -94,12 +96,16 @@ fn show(record: &Record) {
             series.position.as_deref().unwrap_or("-")
         );
     }
-    println!("runtime: {:?}", fields.runtime);
-    println!(
-        "release date: {}",
-        fields.release_date.as_deref().unwrap_or("-")
-    );
-    if let Some(revision) = &record.revision {
-        println!("revision: {}", String::from_utf8_lossy(revision));
+    if let Some(runtime) = &fields.runtime {
+        println!("runtime: {} {:?}", runtime.original, runtime.unit);
     }
+    println!("release date: {:?}", fields.release_date);
+    println!("isbns: {:?}", fields.isbns);
+    for id in &record.evidence.ids {
+        println!(
+            "id: {} {} {} ({:?})",
+            id.issuer, id.scheme, id.value, id.scope
+        );
+    }
+    println!("regions: {:?}", record.evidence.regions);
 }
