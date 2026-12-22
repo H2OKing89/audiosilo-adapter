@@ -127,7 +127,9 @@ impl AudioSilo {
 pub enum RegionPolicy {
     /// Only a listing for the requested region does. Otherwise the record
     /// carries just the regions AudioSilo lists: `Binding::read` reports it
-    /// with the usage `Blocked`, and `details::get` and `Sources::read`
+    /// with a usage that is never selected automatically (`Blocked`, or
+    /// `Conflict` or `Suggestion` if the region lists other ASINs; see the
+    /// README's "Results" table), and `details::get` and `Sources::read`
     /// report [`Issue::Mismatch`]. This is the default.
     #[default]
     Listed,

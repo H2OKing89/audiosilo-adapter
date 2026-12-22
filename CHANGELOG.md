@@ -4,7 +4,7 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the crate stays on
 0.x (see "Versioning" in the README).
 
-## [0.2.0] - Unreleased
+## [0.2.0] - 2026-12-22
 
 Built against audible-rs rev `baf3ef9` (0.1.0-alpha.13), whose provider
 interface replaces the one 0.1.0 used. Hosts on `797911b` stay on 0.1.0.
