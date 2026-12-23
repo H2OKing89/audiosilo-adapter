@@ -601,24 +601,35 @@ async fn another_asin_than_the_listed_ones_conflicts() {
     assert_eq!(one(&server.provider(), "us").await, Err(Issue::Mismatch));
 }
 
-/// An entry the adapter cannot read may name any region.
+/// An unusable entry does not spoil the others, but it may name any region.
 #[tokio::test]
-async fn an_unreadable_listing_is_not_exhaustive() {
-    let mut rec = recording("rec", &[("us", ASIN)]);
-    let entries = rec["asin"].as_array_mut().unwrap();
-    entries.push(json!({"region": "de"}));
-    let server = catalogue(work("book", json!([rec])));
-    let record = one(&server.provider(), "us").await.unwrap();
-    let Regions::Listings {
-        included,
-        exhaustive,
-        ..
-    } = record.evidence.regions
-    else {
-        panic!("{:?}", record.evidence.regions)
-    };
-    assert_eq!(included, ["us"]);
-    assert!(!exhaustive);
+async fn unusable_listings_are_skipped() {
+    for entry in [
+        json!({"region": "de"}),
+        json!({"region": "us", "asin": ""}),
+        json!({"region": "us", "asin": " B0"}),
+        json!({"region": "", "asin": "B0SECOND00"}),
+        json!(null),
+    ] {
+        let mut rec = recording("rec", &[("us", ASIN)]);
+        rec["asin"].as_array_mut().unwrap().push(entry.clone());
+        let server = catalogue(work("book", json!([rec])));
+        let record = one(&server.provider(), "us").await.unwrap();
+        assert_eq!(record.evidence.ids.len(), 3, "{entry}");
+        assert_eq!(
+            record.evidence.regions,
+            Regions::Listings {
+                included: vec!["us".into()],
+                excluded: vec![],
+                exhaustive: false,
+            },
+            "{entry}"
+        );
+        // It could be the listing that contradicts the request.
+        let unlisted = server.builder().region_policy(RegionPolicy::Unlisted);
+        let unlisted = unlisted.build().unwrap();
+        assert_eq!(one(&unlisted, "de").await, Err(Issue::Mismatch), "{entry}");
+    }
 }
 
 #[tokio::test]
@@ -1069,6 +1080,9 @@ async fn region_gap_can_be_reviewed() {
     assert_eq!(shown.selection, Shown::Manual);
     let publisher = shown.fields.publisher.as_deref();
     assert_eq!(publisher, Some("Publisher of Record"));
+    // The decision does not reach the strict read.
+    let report = read(&server.provider(), "de", &["3837155668"]).await;
+    assert_eq!(report.entries[0].result, Err(Issue::Mismatch));
 }
 
 #[tokio::test]

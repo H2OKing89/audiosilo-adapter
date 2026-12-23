@@ -181,27 +181,37 @@ audible-rs decides whether that answers the request:
 | `subject` | `Recording` |
 | `ids` | `audiosilo`/`recording` (`{work}/{recording}`, because AudioSilo's recording ids are unique only within a work), `audiosilo`/`work`, and the recording's regional `audible`/`asin` ids |
 | `path` | Empty, except for the link that `RegionPolicy::Unlisted` adds |
-| `regions` | The regions the recording lists. `exhaustive`, because the API returns every listing AudioSilo has; not if an entry was unreadable or `Unlisted` added a link |
+| `regions` | The regions the recording lists. `exhaustive`, because the API returns every listing AudioSilo has; not if an entry was unusable or `Unlisted` added a link |
 
 About 9,300 recordings list several ASINs for one region (AudioSilo data of
 2026-12-22). All of them are reported, and each one confirms the recording.
 
 AudioSilo uses the same eleven region codes as audible-rs (`us`, `uk`, `de`,
 …; `uk`, not `gb`). A region that is not listed only means that AudioSilo has
-no entry for it, not that the recording is unavailable there. The German edition of *Der
-Astronaut* (ASIN `3837155668`) is listed only under `uk` and `us`, so a `de`
-request gets `Mismatch` under the default `RegionPolicy::Listed`.
+no entry for it, not that the recording is unavailable there. The German
+edition of *Der Astronaut* (ASIN `3837155668`) is listed only under `uk` and
+`us`, so a `de` request gets `Mismatch` under the default
+`RegionPolicy::Listed`.
 `RegionPolicy::Unlisted` also accepts the recording lookup named when it lists
 this exact ASIN only under other regions and lists no ASIN at all for the
-requested region. The proof is then the link in `path`, so `Outcome::actual`
+requested region. It does not if any entry of that list is unusable. The proof is then the link in `path`, so `Outcome::actual`
 stays `None`. `Grant::allow_unlisted` does not replace this setting: it needs
-a recording id that the host already knows.
+a recording id that the host already knows, and a lookup by an ASIN of a region
+that is listed.
 
 ### Reviewing a missing region
 
 With the default policy, a host can offer such a recording to the user with
 audible-rs's `details::display`: preview it, accept or reject it, and change
-that decision later. Do not combine it with `RegionPolicy::Unlisted`.
+that decision later. This works only if AudioSilo lists no ASIN at all for the
+region; a different ASIN there is a conflict that cannot be accepted.
+
+The host provides the store for these decisions, and only `details::display`
+applies them: `details::get` and `Sources::read` still report `Mismatch`. See
+"Reviewing a missing market" in audible-rs's `docs/architecture.md`.
+
+Do not combine this with `RegionPolicy::Unlisted`. Its link makes the region
+look listed, so the review would no longer show that it is missing.
 
 audible-rs can also select a match provisionally by itself, but only if the
 provider attests three facts for every record of an answer

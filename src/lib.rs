@@ -130,8 +130,9 @@ pub enum RegionPolicy {
     /// with a usage that is never selected automatically (`Blocked`, or
     /// `Conflict` if the region lists other ASINs; see the README's
     /// "Results" table), and `details::get` and `Sources::read` report
-    /// [`Issue::Mismatch`]. A host can offer it for review with
-    /// `details::display`. This is the default.
+    /// [`Issue::Mismatch`]. If the region lists no ASIN at all, a host can
+    /// offer the recording for review with `details::display`. This is the
+    /// default.
     #[default]
     Listed,
     /// As [`Listed`](Self::Listed), but also trust AudioSilo's lookup, which
@@ -142,8 +143,8 @@ pub enum RegionPolicy {
     /// this policy the `de` request for *Der Astronaut* above is answered.
     ///
     /// AudioSilo itself does not state that link. Use
-    /// [`Listed`](Self::Listed) with `details::display`, which compares the
-    /// recording and keeps the user's decision instead.
+    /// [`Listed`](Self::Listed) with `details::display` to let the user decide
+    /// instead.
     Unlisted,
 }
 

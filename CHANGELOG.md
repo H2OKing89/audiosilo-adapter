@@ -15,11 +15,15 @@ stay on 0.2.0.
   several. Asking for another ASIN of such a region is now a `Conflict` in
   `Binding::read` (was `Suggestion`); `details::get` still reports `Mismatch`.
 - `Regions::Listings` is `exhaustive`: the API returns every listing AudioSilo
-  has. A recording that is not listed for the requested region can therefore be
-  reviewed with audible-rs's `details::display`.
+  has. If the requested region lists no ASIN at all, audible-rs now reports the
+  market as missing, and a host can offer the recording for review with its new
+  `details::display`.
 - `Evidence::path` is empty unless `RegionPolicy::Unlisted` accepted a
   recording. That policy still works as before with `details::get` and
-  `Sources::read`; do not combine it with `details::display`.
+  `Sources::read`, except that it no longer accepts a recording with an
+  unusable listing; do not combine it with `details::display`.
+- Listing entries without a region or a well-formed ASIN are skipped. Before, a
+  blank value could make the whole record a `Conflict`.
 
 ## [0.2.0] - 2026-12-22
 

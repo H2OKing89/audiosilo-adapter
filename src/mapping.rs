@@ -8,7 +8,7 @@ use audible_domain::library::metadata::{
         Contributor, Date, Description, DurationValue, Image, ImageRef, Language, Precision,
         Series, TextFormat, Unit,
     },
-    identity::{Id, Isbn, Medium, Scope, Subject},
+    identity::{Id, Isbn, Medium, Scope, Subject, valid_text},
 };
 use serde_json::Value;
 use std::{collections::BTreeSet, sync::Arc};
@@ -67,8 +67,8 @@ pub(crate) struct Found {
 impl Found {
     /// The recordings that answer the regional ASIN `wanted`: every one that
     /// lists it for the region, or else the one lookup named. Each carries
-    /// what AudioSilo states about it, never a copy of the request, so
-    /// audible-rs can judge the match.
+    /// what AudioSilo states about it, so audible-rs can judge the match. Only
+    /// the link that [`RegionPolicy::Unlisted`] adds copies the request.
     pub(crate) fn records(
         &self,
         wanted: &Id,
@@ -102,8 +102,9 @@ impl Found {
             .filter(|r| listings(r).any(|(a, g)| a == asin && g == region))
             .collect();
         if listed.is_empty() {
-            let trusted =
-                policy == RegionPolicy::Unlisted && !listings(named).any(|(_, g)| g == region);
+            let trusted = policy == RegionPolicy::Unlisted
+                && all_listings_usable(named)
+                && !listings(named).any(|(_, g)| g == region);
             return Ok(vec![self.record(named, wanted, trusted, descriptions)]);
         }
         if !listed.iter().any(is_named) {
@@ -138,8 +139,6 @@ impl Found {
             parent: None,
         }));
         let regions: BTreeSet<&str> = listed.iter().map(|(region, _)| *region).collect();
-        let entries = recording.get("asin").and_then(Value::as_array);
-        let readable = entries.is_some_and(|all| all.len() == listings(recording).count());
         // AudioSilo's lookup knows no regions, so only the policy may link a
         // regional product.
         let path = trusted.then(|| Link {
@@ -157,11 +156,11 @@ impl Found {
                     included: regions.into_iter().map(str::to_owned).collect(),
                     excluded: Vec::new(),
                     // The API returns every listing AudioSilo has, unless an
-                    // entry was unreadable. That does not deny gaps in its
+                    // entry was unusable. That does not deny gaps in its
                     // data. audible-rs takes a link to a region that a
                     // complete list lacks for an exclusion, so the list is
                     // not called complete where the policy adds one.
-                    exhaustive: readable && !trusted,
+                    exhaustive: !trusted && all_listings_usable(recording),
                 },
             },
             // AudioSilo states no version of a record.
@@ -192,7 +191,8 @@ fn ids(v: &Value, scheme: &str, subject: Subject) -> Vec<Id> {
         .collect()
 }
 
-/// The `(asin, region)` pairs a recording lists.
+/// The usable `(asin, region)` pairs a recording lists. One unusable id would
+/// make audible-rs reject the whole record.
 fn listings(recording: &Value) -> impl Iterator<Item = (&str, &str)> {
     recording
         .get("asin")
@@ -200,6 +200,13 @@ fn listings(recording: &Value) -> impl Iterator<Item = (&str, &str)> {
         .into_iter()
         .flatten()
         .filter_map(|entry| Some((entry.get("asin")?.as_str()?, entry.get("region")?.as_str()?)))
+        .filter(|(asin, region)| plausible_asin(asin) && valid_text(region))
+}
+
+/// Whether [`listings`] returns every entry. One left out may name any region.
+fn all_listings_usable(recording: &Value) -> bool {
+    let entries = recording.get("asin").and_then(Value::as_array);
+    entries.is_some_and(|all| all.len() == listings(recording).count())
 }
 
 /// A stated string, kept even when empty: `None` means unstated.
