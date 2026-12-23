@@ -17,6 +17,7 @@ interfaces, and this crate follows one pinned revision of it.
 
 | audiosilo-adapter | audible-rs rev | audible-rs version | AudioSilo API |
 |---|---|---|---|
+| 0.3.0 | `e46607a` (`Provider::lookup`) | 0.1.0-alpha.13 | v1 (OpenAPI 1.0.0) |
 | 0.2.0 | `baf3ef9` (`Provider::lookup`) | 0.1.0-alpha.13 | v1 (OpenAPI 1.0.0) |
 | 0.1.0 | `797911b` (`Provider::fetch`) | 0.1.0-alpha.13 | v1 (OpenAPI 1.0.0) |
 
@@ -44,9 +45,9 @@ Tested on stable Rust only; no minimum supported Rust version is declared.
 
 ```toml
 [dependencies]
-audible-application = { git = "https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git", rev = "baf3ef9669d97f759c5f77c336d55c3231220996" }
-audible-domain = { git = "https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git", rev = "baf3ef9669d97f759c5f77c336d55c3231220996" }
-audiosilo-adapter = { git = "https://gitlab.qking.dev/H2OKing/audiosilo-adapter.git", tag = "v0.2.0" }
+audible-application = { git = "https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git", rev = "e46607a0a9a0980eccde77b088c9d096a39b1e39" }
+audible-domain = { git = "https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git", rev = "e46607a0a9a0980eccde77b088c9d096a39b1e39" }
+audiosilo-adapter = { git = "https://gitlab.qking.dev/H2OKing/audiosilo-adapter.git", tag = "v0.3.0" }
 tokio = { version = "1", features = ["rt"] }
 ```
 
@@ -179,23 +180,39 @@ audible-rs decides whether that answers the request:
 |---|---|
 | `subject` | `Recording` |
 | `ids` | `audiosilo`/`recording` (`{work}/{recording}`, because AudioSilo's recording ids are unique only within a work), `audiosilo`/`work`, and the recording's regional `audible`/`asin` ids |
-| `path` | One link from the requested product to the recording, if a listing for the requested region (or `RegionPolicy::Unlisted`) supports it |
-| `regions` | The regions the recording lists, never `exhaustive`, because AudioSilo's lists have gaps |
+| `path` | Empty, except for the link that `RegionPolicy::Unlisted` adds |
+| `regions` | The regions the recording lists. `exhaustive`, because the API returns every listing AudioSilo has; not if an entry was unreadable or `Unlisted` added a link |
 
 About 9,300 recordings list several ASINs for one region (AudioSilo data of
-2026-12-22). audible-rs treats two ids that differ only in their value as a
-conflict, so for such a region `ids` contains only the requested ASIN, or none
-if another one was requested. The region still appears in `regions`.
+2026-12-22). All of them are reported, and each one confirms the recording.
 
 AudioSilo uses the same eleven region codes as audible-rs (`us`, `uk`, `de`,
-…; `uk`, not `gb`). Its lists can be incomplete. The German edition of *Der
+…; `uk`, not `gb`). A region that is not listed only means that AudioSilo has
+no entry for it, not that the recording is unavailable there. The German edition of *Der
 Astronaut* (ASIN `3837155668`) is listed only under `uk` and `us`, so a `de`
 request gets `Mismatch` under the default `RegionPolicy::Listed`.
 `RegionPolicy::Unlisted` also accepts the recording lookup named when it lists
 this exact ASIN only under other regions and lists no ASIN at all for the
 requested region. The proof is then the link in `path`, so `Outcome::actual`
-stays `None`. `Grant::allow_unlisted` does not replace this setting: it
-requires an exhaustive region list.
+stays `None`. `Grant::allow_unlisted` does not replace this setting: it needs
+a recording id that the host already knows.
+
+### Reviewing a missing region
+
+With the default policy, a host can offer such a recording to the user with
+audible-rs's `details::display`: preview it, accept or reject it, and change
+that decision later. Do not combine it with `RegionPolicy::Unlisted`.
+
+audible-rs can also select a match provisionally by itself, but only if the
+provider attests three facts for every record of an answer
+(`comparison::Coverage`). The adapter attests none of them, so a missing region
+always needs the user's decision:
+
+| Flag | Why it is not set |
+|---|---|
+| `observed_markets` | AudioSilo files some ASINs that were submitted without a region under `us`, and its API does not show which |
+| `complete_narrators` | A few recordings credit only some of their narrators, and nothing marks them |
+| `spoken_languages` | The language is mostly that of the Audible listing, which is occasionally wrong |
 
 ### Results
 
@@ -205,7 +222,7 @@ says more, the table adds it.
 | Situation | Result |
 |---|---|
 | Lookup's recording lists the ASIN for the region | `Ok(Record)` (`Use::Confirmed`) |
-| Lookup's recording lists the ASIN only for other regions | `Err(Mismatch)`; `Binding::read` returns the record as `Use::Blocked`. If the recording lists one other ASIN for the region it is `Use::Conflict`, and if it lists several, `Use::Suggestion`. `Unlisted` may accept it, see above |
+| Lookup's recording lists the ASIN only for other regions | `Err(Mismatch)`; `Binding::read` returns the record as `Use::Blocked`. If the recording lists other ASINs for the region it is `Use::Conflict`. `Unlisted` may accept it, see above |
 | Several recordings, among them lookup's, list the ASIN for the region | `Err(Duplicate)`; `Binding::read` returns all of them and selects none, or fails with `Duplicate` too if there are more than eight |
 | Episode, or any other kind of id | `Err(Unsupported)`, no request |
 | ASIN is not exactly 10 uppercase ASCII letters or digits | `Err(Invalid)` for that part, no request (lookup is case-sensitive). Keys that audible-rs itself rejects (empty, surrounding whitespace, a comma) make the whole read fail with `Invalid` before the provider runs |

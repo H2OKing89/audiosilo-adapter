@@ -31,7 +31,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 [[package]]
 name = "audible-application"
 version = "0.1.0-alpha.13"
-source = "git+https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git?rev=baf3ef9669d97f759c5f77c336d55c3231220996#baf3ef9669d97f759c5f77c336d55c3231220996"
+source = "git+https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git?rev=e46607a0a9a0980eccde77b088c9d096a39b1e39#e46607a0a9a0980eccde77b088c9d096a39b1e39"
 dependencies = [
  "async-trait",
  "audible-domain",
@@ -42,19 +42,29 @@ dependencies = [
 [[package]]
 name = "audible-domain"
 version = "0.1.0-alpha.13"
-source = "git+https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git?rev=baf3ef9669d97f759c5f77c336d55c3231220996#baf3ef9669d97f759c5f77c336d55c3231220996"
+source = "git+https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git?rev=e46607a0a9a0980eccde77b088c9d096a39b1e39#e46607a0a9a0980eccde77b088c9d096a39b1e39"
 dependencies = [
  "secrecy",
  "thiserror",
 ]
 
 [[package]]
+name = "audible-memory"
+version = "0.1.0-alpha.13"
+source = "git+https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git?rev=e46607a0a9a0980eccde77b088c9d096a39b1e39#e46607a0a9a0980eccde77b088c9d096a39b1e39"
+dependencies = [
+ "async-trait",
+ "audible-application",
+]
+
+[[package]]
 name = "audiosilo-adapter"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "audible-application",
  "audible-domain",
+ "audible-memory",
  "futures-util",
  "reqwest",
  "serde_json",

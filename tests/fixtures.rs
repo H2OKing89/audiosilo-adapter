@@ -1,9 +1,12 @@
 //! Offline tests: the adapter against a local fixture server.
+mod host;
+
 use audible_application::{
     account::identity::Profiled,
     deadline::Deadline,
     library::details::{
         Issue, Key, Record, Report, contract,
+        display::{Mode, Selection as Shown},
         flow::{Binding, Findings, Input, Part, Use},
         get,
         policy::Grant,
@@ -13,7 +16,8 @@ use audible_application::{
 };
 use audible_domain::{
     library::metadata::{
-        evidence::{Origin, Regions, Relation},
+        comparison::{Feature, Reason},
+        evidence::{Origin, Regional, Regions, Relation, Target},
         fields::{Date, ImageRef, Precision, Unit},
         identity::{Id, Identifier, Isbn, Medium, Scope, Subject},
     },
@@ -383,15 +387,13 @@ async fn exact_match_maps_every_field() {
             asin("us", ASIN),
         ]
     );
-    assert_eq!(record.evidence.path.len(), 1);
-    assert_eq!(record.evidence.path[0].from, asin("us", ASIN));
-    assert_eq!(record.evidence.path[0].to, recording_id("book/rec"));
+    assert_eq!(record.evidence.path, [], "the listing is the evidence");
     assert_eq!(
         record.evidence.regions,
         Regions::Listings {
             included: vec!["uk".into(), "us".into()],
             excluded: vec![],
-            exhaustive: false,
+            exhaustive: true,
         }
     );
 
@@ -546,12 +548,13 @@ async fn other_market_is_a_mismatch() {
     let found = found[0].as_ref().unwrap();
     assert_eq!(found.candidates.len(), 1);
     assert_eq!(found.candidates[0].usage, Use::Blocked);
+    assert_eq!(found.candidates[0].assessment.region, Regional::Unlisted);
     assert!(found.automatic().is_none());
 }
 
 /// AudioSilo has thousands of recordings with several ASINs in one region.
 #[tokio::test]
-async fn several_asins_in_one_region_do_not_conflict() {
+async fn every_asin_of_a_region_is_reported() {
     let second = "B0SECOND00";
     let doc = work(
         "book",
@@ -575,13 +578,47 @@ async fn several_asins_in_one_region_do_not_conflict() {
     // A library product of another region is no contradiction either.
     let found = findings(&server.provider(), &[asin("us", ASIN)]).await;
     let record = &found[0].as_ref().unwrap().candidates[0].record;
-    let target = audible_domain::library::metadata::evidence::Target {
+    for listed in [("us", ASIN), ("us", second), ("de", ASIN), ("de", second)] {
+        assert!(record.evidence.ids.contains(&asin(listed.0, listed.1)));
+    }
+    let target = Target {
         product: asin("de", second),
         recordings: vec![],
         edition_numbers: vec![],
     };
     let assessment = record.assess(None, Some(&target));
-    assert_ne!(assessment.identity, Relation::Conflict);
+    assert_eq!(assessment.identity, Relation::Confirmed);
+}
+
+/// The region has two ASINs, and the requested one is neither.
+#[tokio::test]
+async fn another_asin_than_the_listed_ones_conflicts() {
+    let listings = [("uk", ASIN), ("us", "B0SECOND00"), ("us", "B0THIRD000")];
+    let server = catalogue(work("book", json!([recording("rec", &listings)])));
+    let found = findings(&server.provider(), &[asin("us", ASIN)]).await;
+    let found = found[0].as_ref().unwrap();
+    assert_eq!(found.candidates[0].usage, Use::Conflict);
+    assert_eq!(one(&server.provider(), "us").await, Err(Issue::Mismatch));
+}
+
+/// An entry the adapter cannot read may name any region.
+#[tokio::test]
+async fn an_unreadable_listing_is_not_exhaustive() {
+    let mut rec = recording("rec", &[("us", ASIN)]);
+    let entries = rec["asin"].as_array_mut().unwrap();
+    entries.push(json!({"region": "de"}));
+    let server = catalogue(work("book", json!([rec])));
+    let record = one(&server.provider(), "us").await.unwrap();
+    let Regions::Listings {
+        included,
+        exhaustive,
+        ..
+    } = record.evidence.regions
+    else {
+        panic!("{:?}", record.evidence.regions)
+    };
+    assert_eq!(included, ["us"]);
+    assert!(!exhaustive);
 }
 
 #[tokio::test]
@@ -678,7 +715,7 @@ async fn passes_the_provider_contract() {
     let binding = bind(&server.provider());
     let expected = one(&server.provider(), "us").await.unwrap();
     let key = Identifier::Assigned(asin("us", ASIN));
-    contract::check(&binding, "reader", input(key), &expected).await;
+    contract::check_confirmed(&binding, "reader", input(key), &expected).await;
     contract::basic(&binding, require("us").unwrap(), Key::Title(ASIN.into())).await;
 }
 
@@ -1004,6 +1041,34 @@ async fn unlisted_policy_rejects_another_asin_for_the_region() {
         .unwrap();
     let report = read(&unlisted, "de", &["3837155668"]).await;
     assert_eq!(report.entries[0].result, Err(Issue::Mismatch));
+}
+
+/// Without attested coverage, a region gap is never shown automatically, but
+/// a user can accept it.
+#[tokio::test]
+async fn region_gap_can_be_reviewed() {
+    let server = astronaut(&[]);
+    let source = bind(&server.provider());
+    let deadline = within(Duration::from_secs(20));
+    let fields = host::original("Der Astronaut", "english", "437", &["Reader"]);
+    let shelf = host::Shelf::new("de", "3837155668", fields);
+    assert_eq!(
+        shelf.reasons(&source, deadline).await,
+        [
+            Reason::MissingMarket,
+            Reason::UnverifiedMarket,
+            Reason::Unknown(Feature::Product),
+            Reason::Unknown(Feature::Narrators),
+            Reason::Unknown(Feature::Language),
+        ]
+    );
+    let shown = shelf.display(&source, Mode::AllowSession, deadline).await;
+    assert_eq!(shown.selection, Shown::Original);
+    shelf.accept(&source, deadline).await;
+    let shown = shelf.display(&source, Mode::Review, deadline).await;
+    assert_eq!(shown.selection, Shown::Manual);
+    let publisher = shown.fields.publisher.as_deref();
+    assert_eq!(publisher, Some("Publisher of Record"));
 }
 
 #[tokio::test]

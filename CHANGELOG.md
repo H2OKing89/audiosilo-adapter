@@ -4,6 +4,23 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the crate stays on
 0.x (see "Versioning" in the README).
 
+## [0.3.0] - Unreleased
+
+Built against audible-rs rev `e46607a` (0.1.0-alpha.13). Hosts on `baf3ef9`
+stay on 0.2.0.
+
+### Changed
+
+- Every ASIN that a recording lists is reported, also when a region has
+  several. Asking for another ASIN of such a region is now a `Conflict` in
+  `Binding::read` (was `Suggestion`); `details::get` still reports `Mismatch`.
+- `Regions::Listings` is `exhaustive`: the API returns every listing AudioSilo
+  has. A recording that is not listed for the requested region can therefore be
+  reviewed with audible-rs's `details::display`.
+- `Evidence::path` is empty unless `RegionPolicy::Unlisted` accepted a
+  recording. That policy still works as before with `details::get` and
+  `Sources::read`; do not combine it with `details::display`.
+
 ## [0.2.0] - 2026-12-22
 
 Built against audible-rs rev `baf3ef9` (0.1.0-alpha.13), whose provider
