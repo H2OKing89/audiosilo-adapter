@@ -29,7 +29,7 @@ pub const SELECTION_ID: &str = "audiosilo";
 /// The full SHA of the audible-rs commit this release is built and tested
 /// against, spelled exactly as `rev` in this crate's manifest. A host must
 /// use the same git URL and the same spelling (see the README).
-pub const AUDIBLE_RS_REV: &str = "baf3ef9669d97f759c5f77c336d55c3231220996";
+pub const AUDIBLE_RS_REV: &str = "e46607a0a9a0980eccde77b088c9d096a39b1e39";
 
 /// How many ASINs are looked up at once within one `lookup` call.
 const CONCURRENCY: usize = 4;
@@ -128,9 +128,11 @@ pub enum RegionPolicy {
     /// Only a listing for the requested region does. Otherwise the record
     /// carries just the regions AudioSilo lists: `Binding::read` reports it
     /// with a usage that is never selected automatically (`Blocked`, or
-    /// `Conflict` or `Suggestion` if the region lists other ASINs; see the
-    /// README's "Results" table), and `details::get` and `Sources::read`
-    /// report [`Issue::Mismatch`]. This is the default.
+    /// `Conflict` if the region lists other ASINs; see the README's
+    /// "Results" table), and `details::get` and `Sources::read` report
+    /// [`Issue::Mismatch`]. If the region lists no ASIN at all, a host can
+    /// offer the recording for review with `details::display`. This is the
+    /// default.
     #[default]
     Listed,
     /// As [`Listed`](Self::Listed), but also trust AudioSilo's lookup, which
@@ -139,6 +141,10 @@ pub enum RegionPolicy {
     /// requested region. The record then links the requested product to the
     /// recording (`Evidence::path`), which audible-rs accepts as proof. With
     /// this policy the `de` request for *Der Astronaut* above is answered.
+    ///
+    /// AudioSilo itself does not state that link. Use
+    /// [`Listed`](Self::Listed) with `details::display` to let the user decide
+    /// instead.
     Unlisted,
 }
 
@@ -333,6 +339,9 @@ impl Provider for AudioSilo {
                     Ok(None) => Ok(Vec::new()),
                     Err(issue) => Err(*issue),
                 };
+                // Not `finish_observed`: AudioSilo's API does not show which
+                // markets were assigned by default, which casts are partial or
+                // which languages were taken over wrongly (see the README).
                 part.finish(records.map(Answer::all))?;
             }
         }

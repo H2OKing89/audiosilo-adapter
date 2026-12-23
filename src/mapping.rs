@@ -8,13 +8,10 @@ use audible_domain::library::metadata::{
         Contributor, Date, Description, DurationValue, Image, ImageRef, Language, Precision,
         Series, TextFormat, Unit,
     },
-    identity::{Id, Isbn, Medium, Scope, Subject},
+    identity::{Id, Isbn, Medium, Scope, Subject, valid_text},
 };
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::{collections::BTreeSet, sync::Arc};
 
 /// The namespace of regional ASINs, as `details::product::id` spells it.
 pub(crate) const AUDIBLE: &str = "audible";
@@ -70,8 +67,8 @@ pub(crate) struct Found {
 impl Found {
     /// The recordings that answer the regional ASIN `wanted`: every one that
     /// lists it for the region, or else the one lookup named. Each carries
-    /// what AudioSilo states about it, never a copy of the request, so
-    /// audible-rs can judge the match.
+    /// what AudioSilo states about it, so audible-rs can judge the match. Only
+    /// the link that [`RegionPolicy::Unlisted`] adds copies the request.
     pub(crate) fn records(
         &self,
         wanted: &Id,
@@ -105,8 +102,9 @@ impl Found {
             .filter(|r| listings(r).any(|(a, g)| a == asin && g == region))
             .collect();
         if listed.is_empty() {
-            let trusted =
-                policy == RegionPolicy::Unlisted && !listings(named).any(|(_, g)| g == region);
+            let trusted = policy == RegionPolicy::Unlisted
+                && all_listings_usable(named)
+                && !listings(named).any(|(_, g)| g == region);
             return Ok(vec![self.record(named, wanted, trusted, descriptions)]);
         }
         if !listed.iter().any(is_named) {
@@ -117,43 +115,33 @@ impl Found {
         }
         Ok(listed
             .into_iter()
-            .map(|r| self.record(r, wanted, is_named(&r), descriptions))
+            .map(|r| self.record(r, wanted, false, descriptions))
             .collect())
     }
 
-    /// `linked` states that lookup's step from the wanted product to this
-    /// recording holds for the wanted region.
-    fn record(&self, recording: &Value, wanted: &Id, linked: bool, descriptions: bool) -> Record {
+    /// `trusted` applies [`RegionPolicy::Unlisted`]: it links the wanted
+    /// product to this recording although no listing does.
+    fn record(&self, recording: &Value, wanted: &Id, trusted: bool, descriptions: bool) -> Record {
         let work = self.work.get("id").and_then(Value::as_str).unwrap_or("");
         let id = recording.get("id").and_then(Value::as_str).unwrap_or("");
         // A recording id is unique only within its work.
         let this = own("recording", Subject::Recording, format!("{work}/{id}"));
         let mut ids = vec![this.clone(), own("work", Subject::Work, work.to_owned())];
-        let mut regions: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
-        for (asin, region) in listings(recording) {
-            regions.entry(region).or_default().insert(asin);
-        }
-        for (region, asins) in &regions {
-            // Thousands of recordings list several ASINs for one region, but
-            // audible-rs takes two ids that differ only in their value for a
-            // conflict. So of several, report only the wanted one.
-            let scope = Scope::Region((*region).to_owned());
-            let asin = if scope == wanted.scope && asins.contains(wanted.value.as_str()) {
-                Some(wanted.value.as_str())
-            } else {
-                asins.first().copied().filter(|_| asins.len() == 1)
-            };
-            ids.extend(asin.map(|asin| Id {
-                issuer: AUDIBLE.into(),
-                scheme: ASIN.into(),
-                subject: Subject::Product,
-                value: asin.to_owned(),
-                scope,
-                parent: None,
-            }));
-        }
-        let included = regions.keys().map(|r| (*r).to_owned()).collect();
-        let path = linked.then(|| Link {
+        // Thousands of recordings list several ASINs for one region; all of
+        // them identify the recording.
+        let listed: BTreeSet<(&str, &str)> = listings(recording).map(|(a, r)| (r, a)).collect();
+        ids.extend(listed.iter().map(|(region, asin)| Id {
+            issuer: AUDIBLE.into(),
+            scheme: ASIN.into(),
+            subject: Subject::Product,
+            value: (*asin).to_owned(),
+            scope: Scope::Region((*region).to_owned()),
+            parent: None,
+        }));
+        let regions: BTreeSet<&str> = listed.iter().map(|(region, _)| *region).collect();
+        // AudioSilo's lookup knows no regions, so only the policy may link a
+        // regional product.
+        let path = trusted.then(|| Link {
             from: wanted.clone(),
             to: this,
         });
@@ -165,10 +153,14 @@ impl Found {
                 subject: Subject::Recording,
                 path: path.into_iter().collect(),
                 regions: Regions::Listings {
-                    included,
+                    included: regions.into_iter().map(str::to_owned).collect(),
                     excluded: Vec::new(),
-                    // AudioSilo's region lists are known to have gaps.
-                    exhaustive: false,
+                    // The API returns every listing AudioSilo has, unless an
+                    // entry was unusable. That does not deny gaps in its
+                    // data. audible-rs takes a link to a region that a
+                    // complete list lacks for an exclusion, so the list is
+                    // not called complete where the policy adds one.
+                    exhaustive: !trusted && all_listings_usable(recording),
                 },
             },
             // AudioSilo states no version of a record.
@@ -199,7 +191,8 @@ fn ids(v: &Value, scheme: &str, subject: Subject) -> Vec<Id> {
         .collect()
 }
 
-/// The `(asin, region)` pairs a recording lists.
+/// The usable `(asin, region)` pairs a recording lists. One unusable id would
+/// make audible-rs reject the whole record.
 fn listings(recording: &Value) -> impl Iterator<Item = (&str, &str)> {
     recording
         .get("asin")
@@ -207,6 +200,13 @@ fn listings(recording: &Value) -> impl Iterator<Item = (&str, &str)> {
         .into_iter()
         .flatten()
         .filter_map(|entry| Some((entry.get("asin")?.as_str()?, entry.get("region")?.as_str()?)))
+        .filter(|(asin, region)| plausible_asin(asin) && valid_text(region))
+}
+
+/// Whether [`listings`] returns every entry. One left out may name any region.
+fn all_listings_usable(recording: &Value) -> bool {
+    let entries = recording.get("asin").and_then(Value::as_array);
+    entries.is_some_and(|all| all.len() == listings(recording).count())
 }
 
 /// A stated string, kept even when empty: `None` means unstated.

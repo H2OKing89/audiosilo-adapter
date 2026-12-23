@@ -1,17 +1,24 @@
 //! Live tests against the public AudioSilo catalogue. Ignored by default:
 //! `cargo test --locked --test live_audiosilo -- --ignored`.
+mod host;
+
 use audible_application::{
     account::identity::Profiled,
     deadline::Deadline,
     library::details::{
         Issue, Key, Outcome,
+        display::{Mode, Selection as Shown},
+        flow::Binding,
         sources::{Selection, Snapshot, Sources},
     },
 };
-use audible_domain::{library::metadata::fields::Date, marketplace::require};
-use audiosilo_adapter::{AudioSilo, RegionPolicy, SELECTION_ID};
+use audible_domain::{
+    library::metadata::{comparison::Reason, fields::Date},
+    marketplace::require,
+};
+use audiosilo_adapter::{AudioSilo, RegionPolicy, SELECTION_ID, capabilities};
 use std::{
-    sync::OnceLock,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -162,6 +169,25 @@ async fn region_gap_needs_the_unlisted_policy() {
     let fields = &entry.result.as_ref().unwrap().fields;
     assert_eq!(fields.title.as_deref(), Some("Der Astronaut"));
     assert_eq!(fields.spoken.as_ref().unwrap()[0].original, "de");
+}
+
+/// The values are those of Audible's German catalogue.
+#[tokio::test]
+#[ignore = "queries the live public AudioSilo catalogue"]
+async fn region_gap_can_be_reviewed() {
+    let provider = Arc::new(AudioSilo::new().unwrap());
+    let source = Binding::public(SELECTION_ID, capabilities(), Some(provider), None);
+    let deadline = Deadline::new(clock() + Duration::from_secs(30), clock);
+    let cast = ["Richard Barenberg"];
+    let fields = host::original("Der Astronaut", "german", "1096", &cast);
+    let shelf = host::Shelf::new("de", ASTRONAUT, fields);
+    let reasons = shelf.reasons(&source, deadline).await;
+    assert!(reasons.contains(&Reason::MissingMarket), "{reasons:?}");
+    let differs = |r: &Reason| matches!(r, Reason::Difference(_) | Reason::Conflict);
+    assert!(!reasons.iter().any(differs), "{reasons:?}");
+    shelf.accept(&source, deadline).await;
+    let shown = shelf.display(&source, Mode::Review, deadline).await;
+    assert_eq!(shown.selection, Shown::Manual);
 }
 
 /// AudioSilo lists both ASINs for `us` on one recording of 11/22/63.
