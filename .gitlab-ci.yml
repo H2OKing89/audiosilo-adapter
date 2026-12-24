@@ -108,6 +108,8 @@ renovate:
     RENOVATE_ENDPOINT: "$CI_API_V4_URL/"
     RENOVATE_ONBOARDING: "false"
     RENOVATE_REQUIRE_CONFIG: required
+    # Cargo.lock updates have to read audible-rs.
+    RENOVATE_HOST_RULES: '[{"matchHost":"https://gitlab.hackitall.de/","hostType":"gitlab","token":"$AUDIBLE_RS_TOKEN"}]'
   rules:
     - if: '$CI_PIPELINE_SOURCE == "schedule" && $RENOVATE_SCHEDULE == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && $CI_COMMIT_REF_PROTECTED == "true"'
   script:
