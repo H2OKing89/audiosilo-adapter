@@ -47,12 +47,16 @@ Tested on stable Rust only; no minimum supported Rust version is declared.
 [dependencies]
 audible-application = { git = "https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git", rev = "e46607a0a9a0980eccde77b088c9d096a39b1e39" }
 audible-domain = { git = "https://gitlab.hackitall.de/mkb79/audible-rs-clean-architecture.git", rev = "e46607a0a9a0980eccde77b088c9d096a39b1e39" }
-audiosilo-adapter = { git = "https://gitlab.qking.dev/H2OKing/audiosilo-adapter.git", tag = "v0.3.0" }
+audiosilo-adapter = { git = "https://github.com/H2OKing89/audiosilo-adapter.git", tag = "v0.3.0" }
 tokio = { version = "1", features = ["rt"] }
 ```
 
 These two core crates are all a host needs. A host built on the `audible-rs`
 facade adds it with the same URL and `rev`.
+
+The GitHub repository is a mirror of the project's own GitLab server, which is
+not reachable from every country. It has the same commits and tags. Please
+report problems as GitHub issues.
 
 Pin the adapter to a tag, and pick the tag whose `AUDIBLE_RS_REV` matches
 your audible-rs `rev` (see the compatibility table). An unpinned git
