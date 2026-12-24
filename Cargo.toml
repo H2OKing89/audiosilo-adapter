@@ -4,6 +4,7 @@ version = "0.3.0"
 edition = "2024"
 description = "Third-party metadata provider for audible-rs that reads the AudioSilo Meta catalogue"
 readme = "README.md"
+repository = "https://github.com/H2OKing89/audiosilo-adapter"
 license = "MIT"
 publish = false
 

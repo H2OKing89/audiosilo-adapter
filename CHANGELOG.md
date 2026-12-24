@@ -4,6 +4,13 @@ All notable changes to this crate are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); the crate stays on
 0.x (see "Versioning" in the README).
 
+## [Unreleased]
+
+### Changed
+
+- The README installs the crate from its public mirror on
+  [GitHub](https://github.com/H2OKing89/audiosilo-adapter). The tags are the same.
+
 ## [0.3.0] - 2026-12-23
 
 Built against audible-rs rev `e46607a` (0.1.0-alpha.13). Hosts on `baf3ef9`
