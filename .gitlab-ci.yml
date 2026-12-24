@@ -27,10 +27,10 @@ variables:
     - when: on_success
 
 .rust:
-  image: rust:1.94.1-bookworm@sha256:6ae102bdbf528294bc79ad6e1fae682f6f7c2a6e6621506ba959f9685b308a55
+  image: rust:1.100.1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
   cache:
     key:
-      prefix: cargo-1.94.1
+      prefix: cargo-1.100.1
       files: [Cargo.lock]
     paths: [.cache/cargo/registry/, .cache/cargo/git/, target/]
   before_script:
@@ -88,7 +88,7 @@ trivy:
 semgrep:
   extends: .checks
   image:
-    name: semgrep/semgrep:1.189.0@sha256:2408c330d17e5454690bb878ecbe48161ca20dca131c763128f0dc4b01e27d40
+    name: semgrep/semgrep:1.190.0@sha256:7addb2e70ff1a67e571b3b5ace219c6148b3cb0ba533008a6e1cf5d6ef164402
     entrypoint: [""]
   script:
     - semgrep scan --config p/rust --severity ERROR --metrics off --disable-version-check --jobs 2 --error src tests examples
@@ -98,7 +98,7 @@ renovate:
   interruptible: false
   resource_group: renovate
   image:
-    name: renovate/renovate:45.35.2@sha256:180e4b004327273361388434e62b916fc8555e8041ff5ec1a997df9b2a9cccdb
+    name: renovate/renovate:45.50.1@sha256:80fc800d7b00b3e21a9af555d13e355576ff64ad6987e54eb195a65d4815e9a0
     entrypoint: [""]
   environment:
     name: renovate
